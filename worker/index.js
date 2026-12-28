@@ -32,6 +32,7 @@ import {
 const jsonHeaders = {
   'content-type': 'application/json; charset=utf-8',
 }
+const ADMIN_IDLE_TIMEOUT_SECONDS = 30 * 60
 
 const contentCachePath = '/api/content-cache/landing'
 
@@ -169,8 +170,8 @@ export default {
         const token = await signJwt(env, { sub: email, role: 'admin' })
         const client = getClient(env)
         await client.execute({
-          sql: 'INSERT INTO admin_sessions (token_hash, subject, expires_at) VALUES (?, ?, ?) ',
-          args: [await sha256(token), email, Math.floor(Date.now() / 1000) + 60 * 60 * 12],
+          sql: 'INSERT INTO admin_sessions (token_hash, subject, expires_at, last_seen_at) VALUES (?, ?, ?, ?)',
+          args: [await sha256(token), email, Math.floor(Date.now() / 1000) + 60 * 60 * 12, Math.floor(Date.now() / 1000)],
         })
         return json({ token }, request)
       }
@@ -480,9 +481,15 @@ async function ensureSchema(env) {
       token_hash TEXT PRIMARY KEY,
       subject TEXT NOT NULL,
       expires_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
       revoked_at INTEGER
     )
   `)
+  try {
+    await client.execute('ALTER TABLE admin_sessions ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0')
+  } catch {
+    // Existing Dev databases already have the column.
+  }
   await client.execute('CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions (expires_at)')
 }
 
@@ -1354,11 +1361,17 @@ async function requireJwt(request, env) {
   if (payload.role !== 'admin') throw new HttpError('Sesión sin permisos.', 403)
 
   await ensureSchema(env)
+  const now = Math.floor(Date.now() / 1000)
   const session = await getClient(env).execute({
-    sql: 'SELECT token_hash FROM admin_sessions WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1',
-    args: [await sha256(token), Math.floor(Date.now() / 1000)],
+    sql: 'SELECT token_hash FROM admin_sessions WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? AND last_seen_at > ? LIMIT 1',
+    args: [await sha256(token), now, now - ADMIN_IDLE_TIMEOUT_SECONDS],
   })
   if (!session.rows.length) throw new HttpError('Sesión inválida.', 401)
+
+  await getClient(env).execute({
+    sql: 'UPDATE admin_sessions SET last_seen_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
+    args: [now, await sha256(token)],
+  })
 
   return payload
 }
