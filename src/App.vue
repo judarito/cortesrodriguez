@@ -51,6 +51,7 @@ import {
   fetchPublicCatalog,
   fetchQuoteAttributionToken,
   loginAdmin,
+  logoutAdmin,
   reviewAdminTestimonial,
   restoreContentVersion,
   saveContent,
@@ -59,6 +60,7 @@ import {
   uploadImage,
 } from './lib/contentApi'
 import logoUrl from './assets/logo-cortes-rodriguez.png'
+import { loadTurnstileConfig, loadTurnstileScript } from './lib/turnstile.js'
 
 const iconMap = {
   Award,
@@ -119,6 +121,12 @@ const quoteTurnstileToken = ref('')
 const quoteTurnstileError = ref('')
 const quoteTurnstileLoading = ref(false)
 let quoteTurnstileWidgetId = null
+const adminTurnstileContainer = ref(null)
+const adminTurnstileEnabled = ref(false)
+const adminTurnstileToken = ref('')
+const adminTurnstileError = ref('')
+const adminTurnstileLoading = ref(false)
+let adminTurnstileWidgetId = null
 const testimonialForm = ref(createEmptyTestimonialForm(activeLocale.value))
 const testimonialFormStatus = ref('')
 const testimonialFormSubmitting = ref(false)
@@ -1307,7 +1315,7 @@ async function setAdminView(view) {
 async function login() {
   adminStatus.value = 'Iniciando sesión...'
   try {
-    const { token } = await loginAdmin(loginForm.value)
+    const { token } = await loginAdmin({ ...loginForm.value, turnstileToken: adminTurnstileToken.value })
     adminJwt.value = token
     localStorage.setItem('adminJwt', token)
     adminStatus.value = 'Sesión iniciada.'
@@ -1319,7 +1327,42 @@ async function login() {
   }
 }
 
-function logout() {
+function removeAdminTurnstile() {
+  if (adminTurnstileWidgetId !== null && typeof window.turnstile?.remove === 'function') window.turnstile.remove(adminTurnstileWidgetId)
+  adminTurnstileWidgetId = null
+  adminTurnstileToken.value = ''
+}
+
+async function initializeAdminTurnstile() {
+  adminTurnstileLoading.value = true
+  adminTurnstileError.value = ''
+  adminTurnstileEnabled.value = false
+  removeAdminTurnstile()
+  try {
+    const config = await loadTurnstileConfig()
+    if (!config.enabled) return
+    adminTurnstileEnabled.value = true
+    await loadTurnstileScript()
+    await nextTick()
+    if (!isLogin.value || !adminTurnstileContainer.value) throw new Error('container')
+    adminTurnstileWidgetId = window.turnstile.render(adminTurnstileContainer.value, {
+      sitekey: config.siteKey,
+      action: 'editorial_login',
+      theme: 'light',
+      callback: (token) => { adminTurnstileToken.value = token; adminTurnstileError.value = '' },
+      'expired-callback': () => { adminTurnstileToken.value = '' },
+      'error-callback': () => { adminTurnstileToken.value = ''; adminTurnstileError.value = 'No se pudo cargar la verificación. Intenta de nuevo.'; return true },
+    })
+  } catch {
+    adminTurnstileEnabled.value = true
+    adminTurnstileError.value = 'No se pudo cargar la verificación. Intenta de nuevo.'
+  } finally {
+    adminTurnstileLoading.value = false
+  }
+}
+
+async function logout() {
+  await logoutAdmin(adminJwt.value)
   redirectToLoginForExpiredSession('Sesión cerrada.')
 }
 
@@ -1654,6 +1697,7 @@ function formatBytes(bytes) {
 
 onMounted(() => {
   loadContent()
+  if (isLogin.value) initializeAdminTurnstile()
   heroCarouselTimer = window.setInterval(() => {
     nextHeroSlide()
   }, 8400)
@@ -1668,6 +1712,7 @@ onBeforeUnmount(() => {
   if (carouselTimer) window.clearInterval(carouselTimer)
   if (adminToastTimer) window.clearTimeout(adminToastTimer)
   removeQuoteTurnstile()
+  removeAdminTurnstile()
 })
 
 watch(draft, () => {
@@ -1681,6 +1726,7 @@ watch(activeLocale, (locale) => {
   }
   testimonialForm.value.locale = locale
 })
+watch(isLogin, (value) => { if (value) initializeAdminTurnstile(); else removeAdminTurnstile() })
 
 watch(heroSlides, (items) => {
   if (!items.length) {
@@ -1745,7 +1791,11 @@ watch(site, (newSite) => {
           Contraseña
           <input v-model="loginForm.password" type="password" autocomplete="current-password" />
         </label>
-        <button class="admin-save" type="submit"><LogIn :size="18" /> Entrar</button>
+        <div v-if="adminTurnstileEnabled" class="lead-form-full login-turnstile">
+          <div ref="adminTurnstileContainer"></div>
+          <small v-if="adminTurnstileError" class="lead-form-help lead-form-error" role="alert">{{ adminTurnstileError }}</small>
+        </div>
+        <button class="admin-save" type="submit" :disabled="adminTurnstileLoading"><LogIn :size="18" /> Entrar</button>
         <a class="admin-link" href="/">Volver al sitio web</a>
         <span class="admin-status">{{ adminStatus }}</span>
       </form>
@@ -2389,6 +2439,15 @@ watch(site, (newSite) => {
           <button type="button" :class="{ active: activeLocale === 'en' }" @click="switchLocale('en')">EN</button>
         </div>
 
+      <a
+        class="operations-panel-link"
+        href="/app"
+        :aria-label="activeLocale === 'en' ? 'Operations panel: clients and requests' : 'Panel operativo: clientes y solicitudes'"
+        :title="activeLocale === 'en' ? 'Operations panel' : 'Panel operativo'"
+      >
+        <FolderKanban :size="21" aria-hidden="true" />
+      </a>
+
         <button class="menu-button" type="button" aria-label="Abrir menú" @click="menuOpen = !menuOpen">
           <X v-if="menuOpen" :size="25" />
           <Menu v-else :size="25" />
@@ -2397,6 +2456,7 @@ watch(site, (newSite) => {
 
       <nav v-if="menuOpen" class="mobile-nav" aria-label="Móvil">
         <a v-for="(item, index) in navItems" :key="item" :href="navHref(index, item)" @click="menuOpen = false">{{ item }}</a>
+        <a class="operations-menu-link" href="/app"><FolderKanban :size="18" aria-hidden="true" />{{ activeLocale === 'en' ? 'Operations panel' : 'Panel operativo' }}</a>
         <div class="language-switch mobile">
           <button type="button" :class="{ active: activeLocale === 'es' }" @click="switchLocale('es')">ES</button>
           <button type="button" :class="{ active: activeLocale === 'en' }" @click="switchLocale('en')">EN</button>
@@ -2803,8 +2863,13 @@ watch(site, (newSite) => {
       <a class="back-to-top" href="#header" aria-label="Volver al encabezado">
         <ArrowUp :size="24" />
       </a>
-      <a class="admin-floating-link" href="/login" aria-label="Ir al administrador">
-        <Settings :size="22" />
+      <a
+        class="admin-floating-link"
+        href="/login"
+        :aria-label="activeLocale === 'en' ? 'Edit website content' : 'Administrar contenido del sitio'"
+        :title="activeLocale === 'en' ? 'Website content' : 'Contenido del sitio'"
+      >
+        <Settings :size="22" aria-hidden="true" />
       </a>
     </template>
   </div>

@@ -13,7 +13,8 @@ defineProps({
   empty: { type: Boolean, default: false },
   emptyText: { type: String, default: 'No encontramos registros.' },
   skeletonRows: { type: Number, default: 5 },
-  variant: { type: String, default: 'cards' },
+  variant: { type: String, default: 'table' },
+  compact: { type: Boolean, default: false },
 })
 
 defineEmits(['previous', 'next'])
@@ -38,8 +39,8 @@ onUpdated(syncResponsiveLabels)
 </script>
 
 <template>
-  <section ref="listViewRoot" :class="['list-view panel', `list-view-${variant}`]">
-    <header class="list-view-header">
+  <section :style="{ '--list-columns': Math.min(columnCount, 5) }" ref="listViewRoot" :class="['list-view panel', 'list-view-option-b', `list-view-${variant}`, { 'list-view-compact': compact }]">
+    <header v-if="title || description || count !== null || $slots.actions" class="list-view-header">
       <div>
         <div v-if="count !== null" class="list-view-summary"><strong>{{ count }}</strong><span>{{ sharedText(locale, 'recordsFound') }}</span></div>
         <h2 v-if="title">{{ title }}</h2>
@@ -58,7 +59,7 @@ onUpdated(syncResponsiveLabels)
         <thead><tr><slot name="columns" /></tr></thead>
         <tbody>
           <slot name="rows" />
-          <tr v-if="empty"><td class="empty-row" :colspan="100">{{ emptyText }}</td></tr>
+          <tr v-if="empty"><td class="empty-row" :colspan="columnCount">{{ emptyText }}</td></tr>
         </tbody>
       </table>
     </div>
@@ -70,5 +71,58 @@ onUpdated(syncResponsiveLabels)
 </template>
 
 <style>
-.list-view{width:100%;min-width:0;padding:24px 24px 6px;border:1px solid #e5eaf0;border-radius:10px;background:#fff;box-shadow:0 4px 12px rgba(25,47,70,.025)}.list-view-header{display:flex;align-items:start;justify-content:space-between;gap:15px}.list-view-header h2{margin:0 0 6px;color:#223b53;font-size:18px}.list-view-header p{margin:0;color:#8291a5;font-size:12px;line-height:1.5}.list-view-summary{display:flex;align-items:baseline;gap:8px;margin-bottom:6px;color:#8291a5;font-size:13px}.list-view-summary strong{color:#173a55;font-size:29px;letter-spacing:-.05em}.list-view-header-actions{display:flex;align-items:center;gap:8px}.list-view-toolbar{margin:20px 0}.list-view-table{margin-top:22px}.list-view-table table{font-size:13px}.list-view-table th{padding:0 10px 13px;font-size:11px}.list-view-table td{padding:16px 10px;font-size:13px;line-height:1.4;vertical-align:middle}.list-view-pagination{display:flex;align-items:center;justify-content:space-between;padding:17px 0 13px;color:#8291a5;font-size:12px}.list-view-pagination>div{display:flex;gap:8px}.list-view-pagination button{padding:9px 12px;border:1px solid #dce5ed;border-radius:6px;color:#526174;background:#fff;font-size:12px;cursor:pointer}.list-view-pagination button:disabled{opacity:.45;cursor:not-allowed}.list-view-skeleton{display:grid;gap:10px;margin-top:22px}.list-view-skeleton-row{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px;align-items:center;padding:17px 0;border-top:1px solid #f0f2f5}.skeleton-bar{display:block;height:11px;border-radius:999px;background:linear-gradient(90deg,#edf1f5 25%,#f8fafc 50%,#edf1f5 75%);background-size:200% 100%;animation:skeleton-shimmer 1.3s ease-in-out infinite}.skeleton-bar-0{width:72%}.skeleton-bar-1{width:52%}.skeleton-bar-2{width:86%}.list-view-cards .list-view-table{overflow:visible}.list-view-cards .list-view-table table,.list-view-cards .list-view-table tbody{display:block}.list-view-cards .list-view-table thead{display:none}.list-view-cards .list-view-table tr{display:grid;grid-template-columns:minmax(190px,1.35fr) repeat(4,minmax(125px,1fr));gap:16px;align-items:center;margin-bottom:12px;padding:18px 20px;border:1px solid #e2e9f0;border-radius:10px;background:#fbfcfe;box-shadow:0 3px 10px rgba(25,47,70,.035)}.list-view-cards .list-view-table td{display:flex;flex-direction:column;gap:5px;padding:0;border:0;font-size:14px;color:#40566d}.list-view-cards .list-view-table td::before{content:attr(data-label);color:#8291a5;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.06em}.list-view-cards .list-view-table td:first-child .request-link,.list-view-cards .list-view-table td:first-child .client-link{font-size:15px}.list-view-cards .list-view-table .empty-row{display:block;padding:20px;text-align:center}.list-view-cards .list-view-table tr:has(.empty-row){display:block}.list-view-cards .list-view-table tr:last-child{margin-bottom:0}@media(max-width:900px){.list-view-cards .list-view-table tr{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:620px){.list-view{padding:18px 14px 4px}.list-view-cards .list-view-table tr{grid-template-columns:repeat(2,minmax(0,1fr));padding:16px}.list-view-cards .list-view-table td{font-size:13px}.list-view-cards .list-view-table td:first-child{grid-column:1/-1}}@keyframes skeleton-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+.operations-shell .list-view.panel,.list-view{width:100%;min-width:0;overflow:hidden;padding:0;border:1px solid #dee6ed;border-radius:8px;background:#fff;box-shadow:none;color:#304a62;container-type:inline-size}
+.list-view-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 17px;border-bottom:1px solid #e8eef3}
+.list-view-header h2{margin:0 0 5px;color:#183955;font-size:16px;letter-spacing:-.02em}
+.list-view-header p{margin:0;color:#687e90;font-size:12px;line-height:1.5}
+.list-view-summary{display:flex;align-items:baseline;gap:6px;margin-bottom:6px;color:#687e90;font-size:12px}
+.list-view-summary strong{color:#0e4567;font-size:20px}
+.list-view-header-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.list-view-toolbar{padding:16px 17px;border-bottom:1px solid #dee6ed;background:#f8fafc}
+.list-view-table{width:100%;overflow:auto;margin:0}
+.list-view .list-view-table table{min-width:0;width:100%;border-collapse:collapse;text-align:left}
+.list-view .list-view-table th{padding:13px 16px;border-bottom:1px solid #dee6ed;background:#f8fafc;color:#586e80;font-size:11px;font-weight:600;white-space:nowrap}
+.list-view .list-view-table td{padding:16px;border-bottom:1px solid #e8eef3;color:#405b72;font-size:13px;line-height:1.5;vertical-align:middle}
+.list-view .list-view-table th:first-child,.list-view .list-view-table td:first-child{padding-left:17px}
+.list-view-table tbody tr:last-child td{border-bottom:0}
+.list-view-table tbody tr:hover{background:#f7fafc}
+.list-view-table tbody tr.is-selected{background:#edf6f8}
+.list-view-table tbody tr.is-selected td:first-child{box-shadow:inset 3px 0 #137c80}
+.list-view-table td:empty:before{content:'—';color:#8291a5}
+.list-view-table .empty-row::before{display:none}
+.list-view-table .empty-row{padding:32px 16px;text-align:center;color:#687e90}
+.list-view-pagination{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:15px 17px;border-top:1px solid #dee6ed;color:#687e90;font-size:12px}
+.list-view-pagination>div{display:flex;gap:8px}
+.list-view-pagination button{padding:8px 10px;border:1px solid #dce5ed;border-radius:6px;color:#0e4567;background:#fff;font:inherit;font-size:12px;cursor:pointer}
+.list-view-pagination button:disabled{opacity:.45;cursor:not-allowed}
+.list-view-pagination button:not(:disabled):hover{background:#eaf3f6}
+.list-view button:focus-visible,.list-view a:focus-visible{outline:2px solid #137c80;outline-offset:3px}
+.list-view-skeleton{display:grid;padding:0 17px}
+.list-view-skeleton-row{display:grid;grid-template-columns:repeat(var(--list-columns,5),minmax(0,1fr));gap:14px;align-items:center;padding:22px 0;border-bottom:1px solid #edf1f5}
+.skeleton-bar{display:block;height:11px;border-radius:20px;background:linear-gradient(90deg,#edf1f5 25%,#f8fafc 50%,#edf1f5 75%);background-size:200% 100%;animation:skeleton-shimmer 1.3s ease-in-out infinite}
+.skeleton-bar-0{width:72%}.skeleton-bar-1{width:52%}.skeleton-bar-2{width:86%}
+.list-view-compact .list-view-secondary{display:none}
+/* Existing consumers can still explicitly request cards. */
+.list-view-cards .list-view-table{padding:16px}
+.list-view-cards table,.list-view-cards tbody{display:block}
+.list-view-cards thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.list-view-cards tbody tr{display:grid;grid-template-columns:repeat(var(--list-columns,5),minmax(0,1fr));gap:16px;margin-bottom:12px;padding:18px;border:1px solid #dee6ed;border-radius:8px}
+.list-view.list-view-cards .list-view-table td{display:flex;flex-direction:column;gap:5px;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
+.list-view-cards td::before{content:attr(data-label);color:#687e90;font-size:11px}
+.list-view-cards tr:has(.empty-row){display:block}
+@container(max-width:480px){
+ .list-view-header{align-items:flex-start;flex-wrap:wrap}
+ .list-view-table table,.list-view-table tbody{display:block}
+ .list-view-table thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+ .list-view-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;padding:17px;border-bottom:1px solid #dee6ed}
+ .list-view .list-view-table td{display:flex;flex-direction:column;gap:5px;min-width:0;padding:0;border:0;overflow-wrap:anywhere}
+ .list-view-table td::before{content:attr(data-label);color:#687e90;font-size:10px;font-weight:600}
+ .list-view .list-view-table td:first-child{grid-column:1/-1;padding-left:0}
+ .list-view-table tbody tr.is-selected{box-shadow:inset 3px 0 #137c80}
+ .list-view-table tbody tr.is-selected td:first-child{box-shadow:none}
+ .list-view-table tr:has(.empty-row){display:block}
+ .list-view-compact .list-view-secondary{display:none}
+}
+@keyframes skeleton-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+@media(prefers-reduced-motion:reduce){.skeleton-bar{animation:none}}
 </style>

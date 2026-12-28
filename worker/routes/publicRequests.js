@@ -2,6 +2,7 @@ import { enqueueNotification } from './operationsEmail.js'
 import { rankSimilarQuestions } from '../lib/questionSimilarity.js'
 import { normalizeClientEmail } from '../lib/clientIdentity.js'
 import { isPaymentCheckoutBricksEnabled } from '../lib/landingFeatureFlags.js'
+import { verifyTurnstileToken } from '../turnstile.js'
 import {
   attachmentPayload,
   discardStoredAttachments,
@@ -109,7 +110,7 @@ export async function handlePublicRequests(request, env) {
   }
   if (env.TURNSTILE_SECRET_KEY) {
     const token = text(parsed.fields.turnstileToken)
-    if (!token || token.length > 2048 || !await verifyTurnstile(token, request, env.TURNSTILE_SECRET_KEY)) {
+    if (!token || token.length > 2048 || !await verifyTurnstileToken(token, request, env.TURNSTILE_SECRET_KEY, 'request_create')) {
       return response({ error: 'No se pudo verificar el envío. Actualiza la verificación e inténtalo de nuevo.' }, 400)
     }
   }
@@ -310,7 +311,7 @@ async function createPublicQuote(request, env) {
   if (!isUuid(idempotencyKey)) return response({ error: 'La clave de envío no es válida. Recarga el formulario e inténtalo de nuevo.' }, 400)
   if (env.TURNSTILE_SECRET_KEY) {
     const token = text(parsed.fields.turnstileToken)
-    if (!token || token.length > 2048 || !await verifyTurnstile(token, request, env.TURNSTILE_SECRET_KEY)) return response({ error: 'No se pudo verificar el envío. Actualiza la verificación e inténtalo de nuevo.' }, 400)
+    if (!token || token.length > 2048 || !await verifyTurnstileToken(token, request, env.TURNSTILE_SECRET_KEY, 'request_create')) return response({ error: 'No se pudo verificar el envío. Actualiza la verificación e inténtalo de nuevo.' }, 400)
   }
   const { neon } = await import('@neondatabase/serverless')
   const sql = neon(env.NEON_DATABASE_URL)
@@ -1775,31 +1776,6 @@ async function parseInput(request) {
     .filter((value) => typeof value === 'string')
     .map((value) => value.trim())
   return { fields, files, attachmentCategories }
-}
-
-async function verifyTurnstile(token, request, secret) {
-  let result
-  try {
-    const verifyResponse = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        secret,
-        response: token,
-        remoteip: request.headers.get('CF-Connecting-IP') || undefined,
-        idempotency_key: crypto.randomUUID(),
-      }),
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!verifyResponse.ok) return false
-    result = await verifyResponse.json()
-  } catch (error) {
-    console.error('No se pudo validar Turnstile:', error.message)
-    return false
-  }
-  return result.success === true
-    && result.hostname === new URL(request.url).hostname
-    && result.action === 'request_create'
 }
 
 function safeName(name) {

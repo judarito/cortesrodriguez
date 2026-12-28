@@ -2,15 +2,24 @@ import fs from 'node:fs/promises'
 import { neon } from '@neondatabase/serverless'
 import dotenv from 'dotenv'
 
-const environmentFile = '.env.dev'
-const loaded = dotenv.config({ path: environmentFile, override: true })
-if (loaded.error) throw new Error(`No se pudo cargar ${environmentFile}; las migraciones operativas están limitadas a dev.`)
-if (process.env.DOTENV_CONFIG_PATH && process.env.DOTENV_CONFIG_PATH !== environmentFile) {
-  throw new Error('Las migraciones operativas de este checkout solo se permiten con .env.dev.')
+const migrationEnvironment = process.env.MIGRATIONS_ENV || 'dev'
+if (!['dev', 'prod'].includes(migrationEnvironment)) {
+  throw new Error('MIGRATIONS_ENV debe ser dev o prod.')
+}
+
+if (migrationEnvironment === 'dev') {
+  const environmentFile = '.env.dev'
+  const loaded = dotenv.config({ path: environmentFile, override: true })
+  if (loaded.error) throw new Error(`No se pudo cargar ${environmentFile}.`)
+  if (process.env.DOTENV_CONFIG_PATH && process.env.DOTENV_CONFIG_PATH !== environmentFile) {
+    throw new Error('Las migraciones operativas de dev solo se permiten con .env.dev.')
+  }
+} else if (process.env.DOTENV_CONFIG_PATH) {
+  throw new Error('MIGRATIONS_ENV=prod no permite DOTENV_CONFIG_PATH; use NEON_DATABASE_URL exportada en el entorno.')
 }
 
 if (!process.env.NEON_DATABASE_URL) {
-  throw new Error('Falta NEON_DATABASE_URL.')
+  throw new Error(`Falta NEON_DATABASE_URL para MIGRATIONS_ENV=${migrationEnvironment}.`)
 }
 
 const sql = neon(process.env.NEON_DATABASE_URL)

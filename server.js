@@ -16,6 +16,7 @@ const adminPassword = process.env.ADMIN_PASSWORD || 'admin-dev-password'
 const jwtSecret = process.env.JWT_SECRET || 'local-development-secret'
 const contentCacheTtlMs = Number(process.env.CONTENT_CACHE_TTL_SECONDS || 0) * 1000
 let contentCache = null
+const localAdminLoginLimits = new Map()
 
 export const app = express()
 const localImageDir = path.join(__dirname, 'local-r2', 'images')
@@ -495,15 +496,68 @@ app.get('/api/content', async (req, res) => {
 })
 
 app.post('/api/admin/login', async (req, res) => {
-  const { email, password } = req.body
-
-  if (email !== adminEmail || password !== adminPassword) {
+  if (Number(req.header('content-length') || 0) > 16 * 1024) {
+    res.status(413).json({ error: 'La solicitud supera el tamaño máximo permitido.' })
+    return
+  }
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
+  const password = typeof req.body?.password === 'string' ? req.body.password : ''
+  if (email.length > 320 || password.length > 512) {
+    res.status(401).json({ error: 'Credenciales inválidas.' })
+    return
+  }
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown'
+  const now = Date.now()
+  const accountKey = `account:${email}`
+  const ipKey = `ip:${ip}`
+  if (isLocalAdminLoginLocked(accountKey, now) || isLocalAdminLoginLocked(ipKey, now)) {
     res.status(401).json({ error: 'Credenciales inválidas.' })
     return
   }
 
+  if (email !== adminEmail.trim().toLowerCase() || password !== adminPassword) {
+    recordLocalAdminLoginFailure(accountKey, now)
+    recordLocalAdminLoginFailure(ipKey, now)
+    res.status(401).json({ error: 'Credenciales inválidas.' })
+    return
+  }
+
+  localAdminLoginLimits.delete(accountKey)
   res.json({ token: signJwt({ sub: email, role: 'admin' }) })
 })
+
+function isLocalAdminLoginLocked(key, now) {
+  const entry = localAdminLoginLimits.get(key)
+  if (!entry) return false
+  if (entry.windowStartedAt + 15 * 60 * 1000 <= now) {
+    localAdminLoginLimits.delete(key)
+    return false
+  }
+  return entry.lockedUntil > now
+}
+
+function recordLocalAdminLoginFailure(key, now) {
+  const current = localAdminLoginLimits.get(key)
+  const withinWindow = current && current.windowStartedAt + 15 * 60 * 1000 > now
+  const failedAttempts = (withinWindow ? current.failedAttempts : 0) + 1
+  const lockedUntil = failedAttempts >= 15
+    ? now + 30 * 60 * 1000
+    : failedAttempts >= 10
+      ? now + 5 * 60 * 1000
+      : failedAttempts >= 5
+        ? now + 60 * 1000
+        : 0
+  localAdminLoginLimits.set(key, {
+    failedAttempts,
+    windowStartedAt: withinWindow ? current.windowStartedAt : now,
+    lockedUntil,
+  })
+  if (localAdminLoginLimits.size > 10000) {
+    for (const [candidate, entry] of localAdminLoginLimits) {
+      if (entry.windowStartedAt + 15 * 60 * 1000 <= now) localAdminLoginLimits.delete(candidate)
+    }
+  }
+}
 
 app.put('/api/admin/content', requireAdmin, async (req, res) => {
   try {

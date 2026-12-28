@@ -2,13 +2,16 @@ import crypto from 'node:crypto'
 import { neon } from '@neondatabase/serverless'
 import 'dotenv/config'
 
-if (!process.env.NEON_DATABASE_URL || !process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) {
-  throw new Error('Faltan NEON_DATABASE_URL, ADMIN_EMAIL o ADMIN_PASSWORD.')
+const adminEmail = process.env.OPERATIONS_ADMIN_EMAIL || process.env.ADMIN_EMAIL
+const adminPassword = process.env.OPERATIONS_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD
+
+if (!process.env.NEON_DATABASE_URL || !adminEmail || !adminPassword) {
+  throw new Error('Faltan NEON_DATABASE_URL, OPERATIONS_ADMIN_EMAIL/ADMIN_EMAIL o OPERATIONS_ADMIN_PASSWORD/ADMIN_PASSWORD.')
 }
 
 const sql = neon(process.env.NEON_DATABASE_URL)
-const email = process.env.ADMIN_EMAIL.trim().toLowerCase()
-const password = process.env.ADMIN_PASSWORD
+const email = adminEmail.trim().toLowerCase()
+const password = adminPassword
 const salt = crypto.randomBytes(16).toString('base64url')
 const hash = crypto.pbkdf2Sync(password, salt, 100000, 32, 'sha256').toString('base64url')
 

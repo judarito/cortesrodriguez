@@ -454,3 +454,52 @@ El primer formulario de la landing es gratuito. El equipo responde desde la app 
 - Para un enlace de agente, validar que el servidor resuelve y persiste la atribución al guardar el lead; manipular `agent_id` desde el navegador no debe cambiarla.
 - Al convertir, mantener el lead Turso y crear una sola reserva Neon enlazada al mismo `leadId`; reabrir/reenvíar el enlace no debe duplicarla.
 - El agente solo lista los leads atribuidos a sus enlaces y el estado de conversión; no puede crear la reserva en nombre del cliente ni ver datos sensibles del pago.
+
+## Checklist de preproducción y smoke tests de Producción
+
+Esta sección es una puerta de salida: cada caso debe quedar en `PASS`, `FAIL` o
+`BLOCKED` con evidencia redactada. Las pruebas locales y los E2E con APIs simuladas no
+sustituyen estos casos. No usar secretos, cookies, tokens, enlaces firmados, datos
+personales reales ni tarjetas reales en la evidencia. En Producción, un pago solo se
+considera confirmado cuando el backend/webhook de Mercado Pago lo confirma.
+
+### Condiciones previas
+
+- [ ] Commit desplegado identificado y rollback documentado antes de iniciar.
+- [ ] Migraciones verificadas en Neon; Turso contiene solo contenido editorial.
+- [ ] Cuentas de prueba separadas para cliente, agente, experto y administración.
+- [ ] Catálogo de adjuntos disponible para el `service_type`. La matriz inicial de la
+  migración 051 deja `min_files=0`; solo se exige una categoría si operaciones la
+  configuró explícitamente en Neon.
+- [ ] Correo, outbox/colas y Mercado Pago disponibles en el entorno correspondiente;
+  registrar IDs de evento redactados, nunca credenciales.
+- [ ] Ventana de observación y plan de reversión aprobados.
+
+### Casos de preproducción y smoke
+
+| ID | Caso y precondiciones | Resultado esperado | Evidencia requerida |
+|---|---|---|---|
+| PRE-01 | Crear una cotización pública con idempotency key nueva y repetir el envío. | Una sola solicitud en Neon, estado `cotizacion`; sin fallback operativo a `contact_leads`. | Respuestas HTTP redactadas, referencia, conteo por hash de idempotencia y comprobación de fuente canónica. |
+| PRE-02 | Consultar la matriz y cargar adjuntos válidos de dos categorías/etapas; probar categoría, MIME, tamaño y cupo inválidos. | Metadatos en Neon y binario en R2; válidos conservados, inválidos rechazados sin inserción parcial. | Catálogo, respuestas 2xx/4xx, IDs y estados sin PII; no incluir `storage_key`. |
+| PRE-03 | Reintentar el mismo checksum y convertir una solicitud con adjuntos previos; probar una categoría obligatoria configurada. | No hay duplicado activo; se conservan adjuntos de `cotizacion`, se agregan los de `reserva` y se informan faltantes sin reservar. | Listados y conteos antes/después, respuesta de completitud y configuración de matriz. |
+| PRE-04 | Crear conversión válida y repetir/redrivear los efectos de correo y notificación interna. | Outbox/cola procesa asíncronamente una vez; fallo de correo queda reintentable/DLQ sin alterar falsamente el estado de negocio. | Estados, IDs de evento, auditoría, conteos de entrega y evidencia de redrive/DLQ redactada. |
+| PRE-05 | Mercado Pago sandbox: Checkout Pro y Bricks; aprobado, rechazo, pendiente/incierto, webhook repetido, firma/monto/moneda/referencia inválidos y doble clic. | Solo backend/webhook válido marca `approved`; retorno manipulado, pendiente o incierto no reserva ni permite otro cobro; reintentos son idempotentes y duplicados quedan en excepción. | Intentos, estados y respuestas del proveedor/backend sin tarjetas ni credenciales. No afirmar aprobación por el retorno del navegador. |
+| PRE-06 | Producción: ventana autorizada, importe controlado y retorno Pro/Bricks; si no hay autorización, no ejecutar cargo. | Verifica correlación de referencia, preferencia, moneda e importe; sin webhook confirmado queda `BLOCKED`, nunca `PASS`. | Autorización, IDs redactados, estado backend/proveedor y conciliación; sin datos bancarios. |
+| PRE-07 | Descargar adjunto `validated` como titular autorizado; repetir con cliente ajeno y estados `pending`, `converting`, `incompatible`, `rejected` y `deleted`. | Solo autorizado descarga; los demás reciben 401/403/404 y no se exponen objetos ni rutas internas. | Códigos HTTP, headers sanitizados, captura sin PII y auditoría de acceso. |
+| PRE-08 | Provocar límites de `token`, `request`, `quote`, `quote_convert`, `quote_attachment_upload/delete` y acciones de pago. | Rechazo controlado (p. ej. 429), sin solicitud, intento o adjunto parcial; recuperación tras la ventana definida. | Acción, timestamps, código HTTP y consulta de que no hubo mutación tras el rechazo. |
+| PRE-09 | API/UI con rol fuera de alcance, usuario inactivo, sesión revocada y permiso retirado en caliente. | 401/403/404 sin filtrar PII, pagos, notas internas ni adjuntos; acciones admin auditadas. | Matriz rol/endpoint, respuestas, capturas y auditoría sin tokens/cookies. |
+| PRE-10 | Validar migraciones 023, 049, 050 y 051 en entorno aislado y comparar Turso/Neon; no reejecutar destructivamente en Producción. | Reejecución idempotente: sin tablas, filas, categorías, intentos, notificaciones o adjuntos duplicados; Neon sigue siendo canónico y Turso editorial. | Versión, constraints, conteos y diff de esquema; confirmar que la matriz personalizada se conserva. |
+| PRE-11 | Rollback de la versión candidata o apagado del flag en staging, con solicitud sin intento y otra pendiente/incierta. | Versión anterior responde; rollback no libera pagos pendientes/inciertos ni permite cambiar método; no se borran R2/Neon sin procedimiento aprobado. | Registro de cambio, health checks, estados antes/después y plan de restauración. |
+| SMOKE-01 | Después del despliegue, abrir `/`, `/solicitud`, `/portal-cliente` y `/app` y crear una cotización de prueba. | Rutas críticas responden 200/estado esperado y la cotización aparece una sola vez en Neon. | Timestamp, commit/versión, códigos HTTP, captura sanitizada y referencia. |
+| SMOKE-02 | Con la solicitud anterior, validar catálogo/adjunto, conversión, correo y notificación interna; no iniciar cobro salvo PRE-06 autorizado. | Flujo llega al estado esperado; efectos asíncronos aparecen una vez y el pago permanece no confirmado sin webhook válido. | Línea de tiempo outbox/eventos, estados Neon, correo/notificación y resultado explícito `no probado` para pago. |
+| SMOKE-03 | Repetir lectura, reintentar evento y comparar Turso/Neon tras el smoke. | Lecturas no mutan; no hay duplicados en solicitudes, adjuntos, notificaciones o correos; no hay cotización operativa en Turso. | Conteos antes/después, referencias redactadas y consulta de fuente canónica. |
+
+### Criterio de salida
+
+- `PASS` exige resultado observado y evidencia asociada al ID; un mock debe marcarse
+  como alcance parcial.
+- Fallos de autorización, duplicación, integridad de pago, exposición de adjuntos,
+  divergencia Turso/Neon o rollback son bloqueos S1/S2 hasta corregirlos o aceptarlos
+  formalmente.
+- Casos de Producción no ejecutados por falta de autorización o pago controlado quedan
+  `BLOCKED`, nunca aprobados por inferencia.

@@ -73,6 +73,14 @@ export async function loginAdmin(credentials) {
   return response.json()
 }
 
+export async function logoutAdmin(jwt) {
+  if (!jwt) return
+  await fetch('/api/admin/logout', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${jwt}` },
+  }).catch(() => {})
+}
+
 export async function saveContent(content, jwt) {
   const revision = content?.contentMeta?.revision || content?.contentMeta?.updatedAt || ''
   const requestId = globalThis.crypto?.randomUUID?.() || `save-${Date.now()}`

@@ -1,11 +1,49 @@
 # Flujo de entornos
 
+## Estado actual del sistema (flujo cotización → reserva)
+
+Rama de trabajo: `dev`, publicada en `origin/dev`. Estado a 2026-11-24 (commit `c9da4cd`, `fix: rebuild request cards with explicit layout`). Producción y `main` no se modificaron con el flujo de cotización → reserva.
+
+### Arquitectura y runtime canónico
+
+- **Runtime operativo canónico: Cloudflare Worker** (`worker/index.js`). Cotizaciones, reservas, pagos, asignación, notificaciones, adjuntos y lectura/escritura de datos operativos se sirven exclusivamente desde el Worker con config `wrangler.jsonc` (prod) y `wrangler.dev.jsonc` (dev).
+- **Node legacy/editorial** (`server.js`, Express): solo sirve contenido editorial, imágenes locales (`local-r2/`) y rutas públicas legacy para desarrollo local. Las rutas operativas no soportadas responden `not_available` (`OPERATIONAL_NOT_AVAILABLE_CODE`) y remiten al Worker; no implementa una variante operativa ni persistencia alternativa. El endpoint legacy `POST /api/quote-requests` fue retirado (el Worker responde `410 quote_endpoint_retired` y Node responde `not_available`; usar `POST /api/public/quotes`).
+- **Neon** (`NEON_DATABASE_URL`): única fuente de verdad operativa (esquema `operations`). La misma fila de `operations.requests` nace con estado `cotizacion` y se reutiliza para reserva, pago y seguimiento; no existe tabla adicional de cotizaciones.
+- **Turso** (`TURSO_URL` / `TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`): solo contenido editorial de la landing. `contact_leads` no participa en el flujo operativo.
+- **R2** (binding `GALLERY_IMAGES`): objetos de adjuntos en `requests/<request_id>/…` y galería editorial. Neon/Turso guardan únicamente metadatos y `storage_key`, nunca binarios.
+- **Cloudflare Queues** (`NOTIFICATION_EVENTS_QUEUE`): outbox → consumidor → efectos idempotentes, con DLQ y reintentos.
+- **Durable Objects** (`APP_NOTIFICATION_HUB` → clase `NotificationHub`, WebSocket Hibernation): realtime de notificaciones y señal `request-updated`.
+- **Resend/outbox**: `notification_outbox` en Neon (idempotente por evento) → Queue → Resend. El webhook `/api/webhooks/resend` actualiza `notification_messages` (Svix/HMAC `RESEND_WEBHOOK_SECRET`).
+- **Mercado Pago**: Checkout Pro (credenciales Pro) y Checkout Bricks (credenciales exclusivas Bricks). El modo efectivo queda persistido por intento (`operations.request_payments.checkout_mode`); Pro es el fallback cuando Bricks está desactivado o no configurado. Valor/TRM se toman de la intención perseguida (`trm_cop_per_usd`, `trm_effective_date`).
+
+### Ciclo de vida de una solicitud
+
+```text
+cotizacion → respuesta aprobada (abierta) → enlace `Reservar` en el correo → reserva/pago → pending/in_review/in_progress → closed
+                         ↘ cancelled
+```
+
+- Los estados válidos en `operations.requests` son `cotizacion`, `pending`, `in_review`, `in_progress`, `closed` y `cancelled` (revisión de la migración `048`); no existe un estado `expired`.
+- La expiración afecta el token de cotización, no el estado: `quote_token_hash` y `quote_expires_at` (2 horas) hacen que `POST /api/public/quotes/convert` rechace la conversión sin cambiar la fila.
+- La creación de la cotización persiste en la misma transacción el evento durable `quote_created` en el outbox; sus efectos (correo interno e in-app) se procesan asíncronamente por Queue/consumidor.
+- La conversión exige completitud documental en la etapa `reserva` mediante la matriz `operations.request_attachment_requirements`; si faltan documentos, revierte solo los objetos de R2 de ese intento.
+- El enlace de reserva se emite solo después de una respuesta aprobada (`PUT /api/app/reviews/responses/:responseId`) o por administración (`POST /api/app/requests/:id/reservation-link`). El correo contenedor incluye el botón `Reservar`.
+
 ## Producción
 
 - Rama: `main`
 - Worker: `cortes-rodriguez-asesores`
-- Base actual: Turso producción
-- Despliegue: únicamente mediante Pull Request aprobado y mergeado a `main`
+- Config: `wrangler.jsonc` (sin `workers_dev`)
+- Base editorial: Turso producción
+- Base operativa: pendiente. `main` solo contiene la plataforma de la landing (migraciones Turso 001-06; sin rutas operativas, colas, Durable Objects ni Flagship publicados). Neon producción con esquema `operations` y migraciones 001-051 en orden debe provisionarse antes del primer despliegue operativo.
+- R2: bucket `cortes-rodriguez-asesores-images` (binding `GALLERY_IMAGES`; también binding remote `cortes_rodriguez_asesores_images`)
+- Queues: `cra-notification-events` (DLQ `cra-notification-events-dlq`); consumidor `max_retries 5`, `retry_delay 60`, DLQ asociada
+- Durable Objects: `NotificationHub` con migración `notifications-hub-v1` por aplicar al primer despliegue
+- Cron: `* * * * *` (despacho del outbox cada minuto)
+- Flagship: app `dacec36c-be99-416b-b1ac-a27abb404a68` (binding `LANDING_FLAGS`); flags `landing_new_request_button`, `payment_checkout_bricks_enabled` en Producción
+- Assets: `dist/` con `not_found_handling: single-page-application`
+- Despliegue: únicamente mediante Pull Request aprobado y mergeado a `main`; migraciones Neon, colas/DLQ, bindings y secretos independientes de Dev (ver [PLAN-DESPLIEGUE-PRODUCCION.md](PLAN-DESPLIEGUE-PRODUCCION.md))
+- Observabilidad: no configurada en `wrangler.jsonc` (pendiente en producción)
 
 ## Desarrollo
 
@@ -14,6 +52,12 @@
 - Base: Turso desarrollo para la landing
 - Base operativa: Neon desarrollo para la plataforma operativa
 - Configuración: `wrangler.dev.jsonc`
+- R2: bucket `cortes-rodriguez-asesores-images-dev` (binding `GALLERY_IMAGES`)
+- Queues: `cra-notification-events-dev` (DLQ `cra-notification-events-dev-dlq`, y esta a su vez DLQ de fallos de almacenamiento `cra-notification-events-dev-dlq-storage-failures`)
+- Cron: `*/30 * * * *`
+- Flagship: app `aabdeecf-cb37-4656-8ef0-d4bcfec436e9` (binding `LANDING_FLAGS`)
+- Observabilidad: activada (`observability.enabled` con logs persistidos)
+- Despliegue automático: `.github/workflows/deploy-dev.yml` publica el Worker dev en cada push a `dev` tras `npm run check` y crea `cra-notification-events-dev` / `cra-notification-events-dev-dlq` si no existen. `.github/workflows/e2e-dev.yml` ejecuta la suite Playwright simulada (Chromium) en PR y push a `dev`. `npm run deploy:dev` (o `npm run deploy`) publica manualmente desde local.
 
 ### Navegación unificada de solicitudes (2026-10-24)
 
@@ -51,12 +95,46 @@ npx wrangler secret put ADMIN_EMAIL --config wrangler.dev.jsonc
 npx wrangler secret put ADMIN_PASSWORD --config wrangler.dev.jsonc
 npx wrangler secret put JWT_SECRET --config wrangler.dev.jsonc
 npx wrangler secret put RESEND_API_KEY --config wrangler.dev.jsonc
+npx wrangler secret put RESEND_OPERATIONS_API_KEY --config wrangler.dev.jsonc
+npx wrangler secret put RESEND_FROM_EMAIL --config wrangler.dev.jsonc
+npx wrangler secret put RESEND_WEBHOOK_SECRET --config wrangler.dev.jsonc
+npx wrangler secret put OPERATIONS_JWT_SECRET --config wrangler.dev.jsonc
 npx wrangler secret put NEON_DATABASE_URL --config wrangler.dev.jsonc
+npx wrangler secret put PUBLIC_APP_URL --config wrangler.dev.jsonc
+npx wrangler secret put PUBLIC_RATE_LIMIT_SECRET --config wrangler.dev.jsonc
 npx wrangler secret put MP_ACCESS_TOKEN --config wrangler.dev.jsonc
 npx wrangler secret put MP_WEBHOOK_SECRET --config wrangler.dev.jsonc
+npx wrangler secret put MP_BRICKS_PUBLIC_KEY --config wrangler.dev.jsonc
+npx wrangler secret put MP_BRICKS_ACCESS_TOKEN --config wrangler.dev.jsonc
 npx wrangler secret put TURNSTILE_SITE_KEY --config wrangler.dev.jsonc
 npx wrangler secret put TURNSTILE_SECRET_KEY --config wrangler.dev.jsonc
 ```
+
+`CONTENT_CACHE_TTL_SECONDS` (editorial, admin de contenido) es una variable no secreta en `[vars]`. Sirve para el cache del contenido de la landing.
+
+### Inventario de variables por función (sin valores ni secretos)
+
+| Función / módulo | Variables requeridas | Bindings usados |
+|---|---|---|
+| Landing editorial y admin de contenido (`worker/index.js`) | `TURSO_URL`/`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `JWT_SECRET`, `CONTENT_CACHE_TTL_SECONDS`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | `ASSETS`, `GALLERY_IMAGES` (galería/páginas) |
+| Autenticación operativa (`operationsAuth.js`) | `NEON_DATABASE_URL`, `OPERATIONS_JWT_SECRET` | — |
+| Catálogo, datos, expertos, reviews, reportes, actividad, excepciones (`operations*`) | `NEON_DATABASE_URL` (+ `OPERATIONS_JWT_SECRET` en sesión) | — |
+| Pagos y reconciliación operativa (`operationsData.js`) | `NEON_DATABASE_URL`, `MP_ACCESS_TOKEN`, `PUBLIC_APP_URL` | — |
+| Colas, outbox y envío de correo (`operationsEmail.js`) | `NEON_DATABASE_URL`, `RESEND_API_KEY` o `RESEND_OPERATIONS_API_KEY`, `RESEND_FROM_EMAIL`, `PUBLIC_APP_URL`, `JWT_SECRET` | `NOTIFICATION_EVENTS_QUEUE` |
+| Campanita in-app y realtime | `NEON_DATABASE_URL` | `APP_NOTIFICATION_HUB` |
+| Webhook de Resend (`resendWebhooks.js`) | `NEON_DATABASE_URL`, `RESEND_WEBHOOK_SECRET` (Svix) | — |
+| Solicitud pública / cotización / reserva / pago (`publicRequests.js`) | `NEON_DATABASE_URL`, `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `MP_ACCESS_TOKEN`, `MP_WEBHOOK_SECRET`, `MP_BRICKS_PUBLIC_KEY`, `MP_BRICKS_ACCESS_TOKEN`, `PUBLIC_APP_URL` | `GALLERY_IMAGES` |
+| Adjuntos públicos y flujo cotización→reserva (`publicAttachments.js`) | `NEON_DATABASE_URL`, `PUBLIC_RATE_LIMIT_SECRET` | `GALLERY_IMAGES` |
+| Portal cliente (`clientPortal.js`) | `NEON_DATABASE_URL`, `OPERATIONS_JWT_SECRET`, `RESEND_API_KEY` o `RESEND_OPERATIONS_API_KEY`, `RESEND_FROM_EMAIL` | `GALLERY_IMAGES` |
+| Feature flags (Bricks, botón de solicitud) | `MP_ACCESS_TOKEN`, `MP_BRICKS_PUBLIC_KEY`, `MP_BRICKS_ACCESS_TOKEN` | `LANDING_FLAGS` (Flagship) |
+| Token de pago por cotización (`getPaymentAccessToken`) | `MP_ACCESS_TOKEN` (Pro), `MP_BRICKS_ACCESS_TOKEN` (Bricks) | — |
+| Node local editorial (`server.js`) | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `JWT_SECRET`, `CONTENT_CACHE_TTL_SECONDS`, `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | — (usa `local-r2/`) |
+
+Notas de composición:
+
+- El login operativo valida contra `operations.users` / `operations.user_credentials` en Neon; `ADMIN_EMAIL`/`ADMIN_PASSWORD` son solo seed/editorial legacy.
+- `RESEND_OPERATIONS_API_KEY` se prefiere para correo operativo y puede cubrir pasarela; el webhook usa `RESEND_WEBHOOK_SECRET`.
+- `MP_BRICKS_ACCESS_TOKEN` no debe copiar el valor de `MP_ACCESS_TOKEN`; el código rechaza ese solapamiento (devuelve `null` si son idénticos).
 
 Para Turnstile en Dev, crea un widget independiente desde **Cloudflare Dashboard → Turnstile → Add widget manually**. Usa modo **Managed**, nombre `CRA formulario público - Dev` y hostname `cortes-rodriguez-asesores-dev.juan-d-ricardo-t.workers.dev` (sin `https://` ni rutas). Copia el Sitekey y el Secret key y cárgalos con los dos comandos anteriores; no los pegues en el repositorio ni en el chat. La app muestra/verifica el desafío cuando ambas variables están configuradas. Crea otro widget y claves independientes para producción cuando se vaya a habilitar allí.
 
@@ -246,3 +324,33 @@ La acción administrativa **Verificar pago** consulta el recurso de pago en Merc
 - Verificación local: `node --test tests/*.test.js` aprobó 120/120, `npm run build` y `git diff --check` pasaron. La prueba nueva de Checkout Pro usa Neon/TRM/Mercado Pago simulados y no genera pagos reales.
 - El resultado Bricks incierto bloquea otro envío y comunica que el cliente no debe volver a pagar todavía; incluye enlace al portal. `bb928e4` está desplegado directamente desde el checkout local; el push a GitHub `dev` se reintentará cuando vuelva DNS.
 - **Pendiente:** verificar visualmente los estados del checkout en ES/EN y escritorio/móvil, además del acceso al portal con y sin sesión; completar la matriz sandbox AUD27-06. No se modificaron `main` ni Producción.
+
+### Flujo cotización → reserva — migraciones 048-051 (2026-11-18 → 2026-11-24)
+
+Aplicadas en `dev` local y pendientes de validación en Neon Dev/Prod. Ver [PLAN-COTIZACION-A-RESERVA.md](PLAN-COTIZACION-A-RESERVA.md) para el detalle de contratos y slices.
+
+- **`048_quote_request_lifecycle.sql`**: estado `cotizacion` en `operations.requests`; columnas `quote_token_hash`, `quote_expires_at`, `quote_converted_at`; índice único parcial sobre `quote_token_hash`; índice por `(status, quote_expires_at)` con `status = 'cotizacion'`; evento `quote_created` en `quote_created/<requestId>` insertado transaccionalmente desde el trigger `capture_notification_domain_event()`; `event_code` ampliado en `notification_rules`.
+- **`049_request_attachment_catalog.sql`**: tabla `operations.request_attachment_requirements` (matriz documental por `service_type`); metadatos de categoría/etapa/trazabilidad y ciclo de estados `pending → validated → rejected/deleted` en `request_attachments` (con `available` migrado a `validated`); trigger DB `validate_request_attachment` (prefijo `storage_key`, MIME, tamaño, cupo por categoría); índice único por `(request_id, checksum_sha256)` en estados activos; vista `request_attachment_gaps` y helper `request_attachments_complete`. Binarios solo en R2.
+- **`050_quote_rate_limit_actions.sql`**: amplía `public_request_rate_limits.action` con `quote`, `quote_convert`, `quote_attachment_upload`, `quote_attachment_delete`.
+- **`051_request_attachment_matrix.sql`**: matriz inicial configurable por servicio/etapa (todas opcionales, `min_files = 0` postura conservadora); etapa `any` para `documento_general`/`factura_comercial`/`instrucciones_embarque` y `reserva` para packing list, documento de transporte y certificado de origen; idempotente y respeta filas ya personalizadas.
+
+### Últimos fixes del flujo cotización → reserva (2026-11-18 → 2026-11-24)
+
+Rama `dev`, ningún despliegue a `main`/Producción:
+
+- `7bcf71f` (`feat: complete quote to reservation flow`): cierre del flujo punto a punto sobre la misma fila Neon.
+- `9261b91` (`feat: move quote attachments to reservation`): la cotización no acepta adjuntos; la carga ocurre al convertir (reserva/pago).
+- `754fba4` (`test: close quote reservation validation`): cubre token, categorías, límites, duplicados, revertido y E2E.
+- `ab99763` (`feat: allow admin responses for quotes`) y `7e25ae5` (`fix: reserve from approved quote email`): respuesta aprobada habilita el enlace `Reservar` en el correo.
+- `c7b3aba` (`fix: include quote question and reservation link`): el correo de respuesta incluye la pregunta y el enlace.
+- `539c718` (`fix: align quote controls and validate reservation links`): validación de tokens de reserva en `reservation-link` y controles alineados.
+- `ee8bc30` / `d27f990` / `a15229f` / `aa62536` (authorize/resolve quote payment con token de cotización, TRM normalizada): la autorización de pago Pro/Bricks acepta el `quoteToken` además de la sesión/submission, con la TRM del intento persistido.
+- `9c9d8d0`, `3ac2856`, `47f91a9`, `98b45a2`, `e475d3f`, `c9da4cd` (estados y tarjetas del listado de solicitudes): estados de cotización/validación legibles, tarjetas del panel sin CTA flotante.
+
+### Prerrequisitos de configuración y validación
+
+- **Neon Dev/Prod**: aplicar migraciones 048-051 en orden; verificar con consultas de humo (`quote_token_hash` único, evento `quote_created` al insertar una cotización, categorías de `request_attachment_requirements` por servicio).
+- **Flags Dev**: `payment_checkout_bricks_enabled` sigue `on`; vuelta a Pro deshabilitando el flag (checkout del front). El modo queda persistido por intento, sin fallback entre tokens.
+- **Credenciales**: `MP_BRICKS_PUBLIC_KEY`/`MP_BRICKS_ACCESS_TOKEN` de la app Bricks (no el token Pro); `RESEND_WEBHOOK_SECRET` debe ser el secreto Svix; `OPERATIONS_JWT_SECRET`, `PUBLIC_APP_URL`, `RESEND_OPERATIONS_API_KEY` y `RESEND_FROM_EMAIL` se configuran como secretos dev.
+- **Validación pendiente**: matriz de aceptación en Neon Dev con Resend, Mercado Pago sandbox y cuentas autenticadas (cotización → enlace → reserva → pago, adjuntos por servicio, notificaciones/reintentos, expiración de token y recuperación Pro/Bricks). Las suites locales y E2E mocks no sustituyen esta validación.
+- **Producción**: aplicar migraciones, colas/DLQ y bindings en una publicación PR a `main`, con credenciales independientes de Dev; mantener `min_files` acorde a la matriz definitiva de operaciones antes de habilitar.

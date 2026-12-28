@@ -4,6 +4,46 @@
 **Rama:** `dev`
 **Modelo:** una sola solicitud en Neon; Turso conserva únicamente contenido editorial.
 
+## Estado de implementación y salida a Producción
+
+### Implementado y comprobado en código/migraciones públicas
+
+- **Fuente canónica:** Neon es la fuente única de verdad de la operación. La misma
+  fila de `operations.requests` nace con estado `cotizacion` y se reutiliza para la
+  reserva, el pago y el seguimiento; no existe ni debe crearse una tabla adicional
+  de cotizaciones. Turso queda limitado al contenido editorial.
+- **Compatibilidad:** el endpoint legacy de cotizaciones fue retirado; las rutas no
+  soportadas por el servidor Node responden `not_available` y el Worker es el runtime
+  operativo canónico.
+- **Adjuntos:** el flujo soporta múltiples adjuntos por solicitud. Los requisitos,
+  categorías, obligatoriedad, cantidades y MIME se leen de la matriz configurable
+  `operations.request_attachment_requirements` y se validan en servidor según el
+  servicio y la etapa. Se admiten PDF, PNG, JPG y WEBP, con controles de tipo,
+  tamaño, estructura y permisos; la cotización no almacena adjuntos y la carga se
+  realiza durante la reserva/pago.
+- **Notificaciones:** `quote_created` se persiste de forma transaccional en Neon y
+  sus efectos de correo e internos se despachan de forma asíncrona mediante outbox y
+  Cloudflare Queues, con estados independientes, idempotencia y reintentos.
+- **Pagos:** Mercado Pago Checkout Pro y Bricks están soportados como modos
+  configurables por flag y credenciales separadas. El modo efectivo queda persistido
+  por intento; Pro es el fallback cuando Bricks está desactivado o no configurado.
+
+### Pendiente antes de declarar Producción lista
+
+- Ejecutar en Dev la matriz de aceptación integrada con Neon, Resend, Mercado Pago
+  sandbox y cuentas autenticadas, incluyendo cotización → enlace → reserva → pago,
+  adjuntos por cada servicio, notificaciones/reintentos, expiración de token y
+  recuperación de Bricks/Pro. Las pruebas locales no sustituyen esta validación.
+- Preparar y verificar en Producción las migraciones Neon, colas/DLQ, bindings y
+  secretos independientes de Dev; no reutilizar credenciales sandbox ni valores del
+  repositorio. Mantener el despliegue sujeto a PR aprobado y merge a `main`.
+- Completar la matriz financiera y visual de Bricks/Pro y la validación manual
+  autenticada del panel, portal cliente y campanita, según los pendientes registrados
+  en [PLAN-COLAS-IDEMPOTENCIA-SEGURIDAD.md](PLAN-COLAS-IDEMPOTENCIA-SEGURIDAD.md).
+- Usar [DEPLOYMENT_ENVIRONMENTS.md](DEPLOYMENT_ENVIRONMENTS.md) como referencia de
+  entornos, configuración y procedimiento de despliegue; este documento no sustituye
+  ese plan operativo ni autoriza un despliegue.
+
 ### Estado de cierre local — 2026-11-19
 
 - Slices A–F implementados en `dev`: persistencia, API Worker, compatibilidad Node,

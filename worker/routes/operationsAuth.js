@@ -1,4 +1,5 @@
 const encoder = new TextEncoder()
+import { verifyTurnstileToken } from '../turnstile.js'
 
 async function getNeonClient(env) {
   const { neon } = await import('@neondatabase/serverless')
@@ -14,9 +15,16 @@ export async function handleOperationsAuth(request, env) {
 }
 
 async function login(request, env) {
+  if (Number(request.headers.get('content-length') || 0) > 16 * 1024) {
+    return response({ error: 'La solicitud supera el tamaño máximo permitido.' }, 413)
+  }
   const body = await request.json().catch(() => ({}))
   const email = normalize(body.email).toLowerCase()
   const password = typeof body.password === 'string' ? body.password : ''
+  if (env.TURNSTILE_SECRET_KEY && (!isValidTurnstileToken(body.turnstileToken) || !await verifyTurnstileToken(body.turnstileToken, request, env.TURNSTILE_SECRET_KEY, 'operations_login'))) {
+    return response({ error: 'No se pudo verificar el acceso. Actualiza la verificación e inténtalo de nuevo.' }, 400)
+  }
+  if (email.length > 320 || password.length > 512) return invalidCredentials()
   if (!email || !password) return response({ error: 'Correo y contraseña son obligatorios.' }, 400)
   if (!env.NEON_DATABASE_URL || !env.OPERATIONS_JWT_SECRET) return response({ error: 'Falta configurar la autenticación operativa.' }, 500)
 
@@ -43,19 +51,20 @@ async function login(request, env) {
   const user = users[0]
   if (!user || !user.active || (user.locked_until && new Date(user.locked_until) > new Date())) {
     await recordFailedLogin(sql, attemptKeys)
+    if (user?.id) await recordFailedLoginAudit(sql, user.id, email, user.active ? 'inactive_or_locked' : 'inactive')
     return invalidCredentials()
   }
 
   const hash = await derivePassword(password, user.password_salt)
   if (!timingSafeEqual(hash, user.password_hash)) {
     await recordFailedLogin(sql, attemptKeys)
+    await recordFailedLoginAudit(sql, user.id, email, 'password_mismatch')
     return invalidCredentials()
   }
 
   await sql`
     DELETE FROM operations.login_attempt_limits
-    WHERE (scope = 'account' AND identifier_hash = ${attemptKeys.account})
-       OR (scope = 'ip' AND identifier_hash = ${attemptKeys.ip})
+    WHERE scope = 'account' AND identifier_hash = ${attemptKeys.account}
   `
 
   const roles = await sql`SELECT r.name, r.label FROM operations.user_roles ur JOIN operations.roles r ON r.id = ur.role_id WHERE ur.user_id = ${user.id}`
@@ -77,6 +86,7 @@ async function login(request, env) {
 }
 
 function invalidCredentials() { return response({ error: 'Credenciales inválidas.' }, 401) }
+function isValidTurnstileToken(value) { return typeof value === 'string' && value.length > 0 && value.length <= 2048 }
 
 async function getLoginAttemptKeys(request, email, secret) {
   const address = request.headers.get('cf-connecting-ip') || ''
@@ -113,6 +123,17 @@ async function recordFailedLogin(sql, keys) {
       END,
       expires_at = NOW() + INTERVAL '1 day'
   `
+}
+
+async function recordFailedLoginAudit(sql, userId, email, reason) {
+  try {
+    await sql`
+      INSERT INTO operations.audit_log (user_id, action, entity_type, metadata)
+      VALUES (${userId}, 'login_failed', 'session', ${JSON.stringify({ emailHash: await sha256(email), reason })}::jsonb)
+    `
+  } catch (error) {
+    console.warn('No se pudo registrar el intento fallido de login:', error?.message || 'error desconocido')
+  }
 }
 
 async function cleanupExpiredLoginAttempts(sql) {

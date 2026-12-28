@@ -25,6 +25,14 @@ function mockDatabase({ locked = false, users = [] } = {}) {
   }
 }
 
+async function passwordHash(password, salt) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits'])
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256)
+  let binary = ''
+  new Uint8Array(bits).forEach((byte) => { binary += String.fromCharCode(byte) })
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
 async function attemptLogin(db) {
   const originalFetch = globalThis.fetch
   globalThis.fetch = db.fetch
@@ -69,4 +77,50 @@ test('expired login attempt cleanup is limited to 100 rows and locks selected ro
   assert.ok(cleanup)
   assert.match(cleanup.query, /LIMIT 100/)
   assert.match(cleanup.query, /FOR UPDATE SKIP LOCKED/)
+})
+
+test('successful operational login clears only the account bucket and preserves the IP bucket', async () => {
+  const salt = 'test-salt'
+  const db = mockDatabase({ users: [{
+    id: '00000000-0000-4000-8000-000000000001',
+    email: 'admin@example.test',
+    full_name: 'Admin',
+    active: true,
+    password_hash: await passwordHash('correct-password', salt),
+    password_salt: salt,
+    locked_until: null,
+  }] })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = db.fetch
+  try {
+    const result = await handleOperationsAuth(new Request('https://app.example.test/api/app/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '198.51.100.27' },
+      body: JSON.stringify({ email: 'admin@example.test', password: 'correct-password' }),
+    }), env)
+    assert.equal(result.status, 200)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  const deletion = db.requests.find(({ query }) => query.includes('DELETE FROM operations.login_attempt_limits') && query.includes("scope = 'account'"))
+  assert.ok(deletion)
+  assert.match(deletion.query, /scope = 'account'/)
+  assert.doesNotMatch(deletion.query, /scope = 'ip'/)
+})
+
+test('oversized operational login is rejected before accessing the database', async () => {
+  const db = mockDatabase()
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = db.fetch
+  try {
+    const result = await handleOperationsAuth(new Request('https://app.example.test/api/app/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': '20000' },
+      body: JSON.stringify({ email: 'admin@example.test', password: 'correct-password' }),
+    }), env)
+    assert.equal(result.status, 413)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.equal(db.requests.length, 0)
 })

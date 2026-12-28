@@ -16,6 +16,7 @@ import LanguageToggle from '../shared/components/LanguageToggle.vue'
 import OperationsShell from './OperationsShell.vue'
 import { getInitialLocale, localeTag } from '../lib/locale.js'
 import { uiEnglish, uiEnglishExtra } from './operationsTranslations.js'
+import { loadTurnstileConfig, loadTurnstileScript } from '../lib/turnstile.js'
 
 const locale = ref(getInitialLocale())
 const todayLabel = computed(() => new Intl.DateTimeFormat(localeTag(locale.value), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date()))
@@ -30,6 +31,12 @@ const form = ref({ email: '', password: '' })
 const loading = ref(false)
 const sessionChecking = ref(Boolean(token.value))
 const error = ref('')
+const turnstileContainer = ref(null)
+const turnstileEnabled = ref(false)
+const turnstileToken = ref('')
+const turnstileError = ref('')
+const turnstileLoading = ref(false)
+let turnstileWidgetId = null
 const activeMenu = ref('Inicio')
 const mobileMenuOpen = ref(false)
 const moduleLoading = ref(false)
@@ -41,7 +48,21 @@ const clientDetailLoading = ref(false)
 const clientDetailError = ref('')
 const requests = ref([])
 const requestDetail = ref(null)
+const requestDetailId = ref('')
+const detailOpen = computed(() => Boolean(requestDetailId.value || clientDetailId.value))
+const canReadClients = computed(() => user.value?.permissions?.includes('clients.read'))
+let requestDetailSeq = 0
 const requestDetailTab = ref('overview')
+const requestNextStep = computed(() => {
+  const detail = requestDetail.value
+  if (!detail) return null
+  const en = locale.value === 'en'
+  if (['closed', 'cancelled'].includes(detail.request.status)) return { tab: 'activity', label: en ? 'View case activity' : 'Consultar actividad del caso' }
+  if (detail.responses?.some((response) => response.status === 'pending_admin_review')) return { tab: 'responses', label: en ? 'Review expert response' : 'Revisar respuesta del experto' }
+  if (detail.request.status === 'cotizacion') return { tab: 'responses', label: en ? 'Review quote' : 'Revisar cotización' }
+  if (isAdmin.value && !detail.assignment?.expertId) return { tab: 'expert', label: en ? 'Assign an expert' : 'Asignar un experto' }
+  return { tab: 'responses', label: en ? 'Follow up on responses' : 'Hacer seguimiento a las respuestas' }
+})
 const requestDetailNotice = ref('')
 const reservationLinkLoading = ref(false)
 const reservationLink = ref('')
@@ -105,19 +126,19 @@ const recipientForm = ref({ name: '', email: '', recipientType: 'to' })
 const ruleForm = ref({ name: '', eventCode: 'payment_approved', serviceType: 'all', recipientIds: [] })
 
 const menuItems = [
-  { label: 'Inicio', permission: 'dashboard.read', icon: '⌂' },
-  { label: 'Clientes', permission: 'clients.read', icon: 'CL' },
-  { label: 'Solicitudes', permission: 'requests.read', icon: 'SO' },
-  { label: 'Pagos', permission: 'payments.read', icon: '$' },
-  { label: 'Documentos', permission: 'documents.read', icon: 'DO' },
-  { label: 'Reportes', permission: 'reports.read', icon: 'RE' },
-  { label: 'Usuarios y roles', permission: 'users.manage', icon: 'US' },
-  { label: 'Configuración', permission: 'settings.manage', icon: '⚙' },
-  { label: 'Servicios y consultas', permission: 'services.manage', icon: 'SV' },
-  { label: 'Enlaces de agentes', permission: 'agent_links.manage', icon: 'AG' },
-  { label: 'Feedback de clientes', permission: 'responses.review', icon: 'FB' },
-  { label: 'Preguntas similares', permission: 'responses.similarity.review', icon: 'QS' },
-  { label: 'Excepciones de notificaciones', permission: 'notifications.ops', icon: 'NO' },
+  { label: 'Inicio', permission: 'dashboard.read', icon: '⌂', group: 'Operación' },
+  { label: 'Clientes', permission: 'clients.read', icon: 'CL', group: 'Operación' },
+  { label: 'Solicitudes', permission: 'requests.read', icon: 'SO', group: 'Operación' },
+  { label: 'Pagos', permission: 'payments.read', icon: '$', group: 'Operación' },
+  { label: 'Documentos', permission: 'documents.read', icon: 'DO', group: 'Operación' },
+  { label: 'Reportes', permission: 'reports.read', icon: 'RE', group: 'Operación' },
+  { label: 'Usuarios y roles', permission: 'users.manage', icon: 'US', group: 'Administración' },
+  { label: 'Configuración', permission: 'settings.manage', icon: '⚙', group: 'Administración' },
+  { label: 'Servicios y consultas', permission: 'services.manage', icon: 'SV', group: 'Configuración comercial' },
+  { label: 'Enlaces de agentes', permission: 'agent_links.manage', icon: 'AG', group: 'Configuración comercial' },
+  { label: 'Feedback de clientes', permission: 'responses.review', icon: 'FB', group: 'Calidad y comunicación' },
+  { label: 'Preguntas similares', permission: 'responses.similarity.review', icon: 'QS', group: 'Calidad y comunicación' },
+  { label: 'Excepciones de notificaciones', permission: 'notifications.ops', icon: 'NO', group: 'Calidad y comunicación' },
 ]
 const visibleMenu = computed(() => menuItems.filter((item) => user.value?.permissions?.includes(item.permission) || (item.label === 'Solicitudes' && isExpert.value && user.value?.permissions?.includes('expert_requests.read')) || (item.label === 'Preguntas similares' && user.value?.roles?.includes('admin')) || (item.label === 'Excepciones de notificaciones' && user.value?.roles?.includes('admin'))))
 const shellMenuItems = computed(() => visibleMenu.value.map((item) => ({ ...item, displayLabel: tx(item.label), badge: item.label === 'Solicitudes' ? requestCount.value : undefined })))
@@ -183,20 +204,6 @@ function notificationClass(status) {
   if (status === 'sent' || status === 'accepted') return 'status-blue'
   if (status === 'failed') return 'status-red'
   return 'status-amber'
-}
-
-function requestCardFields(request) {
-  const fields = [
-    { label: tx('Servicio'), value: labelValue(request.serviceType) },
-    { label: tx('Producto'), value: labelValue(request.productType) },
-  ]
-  if (requestTab.value === 'assigned') fields.push({ label: tx('Experto'), value: request.expertName || tx('Sin nombre') })
-  fields.push(
-    { label: tx('Fuente'), value: sourceLabel(request.source) },
-    { label: tx('Agente'), value: agentLabel(request) },
-    { label: tx('Fecha'), value: formatDate(request.createdAt) },
-  )
-  return fields
 }
 
 const attachmentCategories = {
@@ -317,6 +324,7 @@ async function loadModule(module, page = 1) {
 }
 
 async function selectMenu(item) {
+  if (activeMenu.value !== item.label) { closeRequestDetail(); closeClientDetail() }
   activeMenu.value = item.label
   mobileMenuOpen.value = false
   if (item.label === 'Inicio') await loadDashboard()
@@ -378,6 +386,9 @@ async function createNotificationRule() {
 
 
 async function openRequestDetail(item, { refresh = false } = {}) {
+  const detailSeq = ++requestDetailSeq
+  requestDetailId.value = item.id
+  closeClientDetail()
   if (!refresh) {
     requestDetail.value = null
     requestDetailTab.value = 'overview'
@@ -403,11 +414,13 @@ async function openRequestDetail(item, { refresh = false } = {}) {
     const response = await appFetch(`/api/app/requests/${item.id}`, { headers: { Authorization: `Bearer ${token.value}` } })
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(data.error || 'No se pudo cargar el detalle de la solicitud.')
+    if (detailSeq !== requestDetailSeq) return
     requestDetail.value = data
     assignmentExpertId.value = data.assignment?.expertId || ''
     if (isAdmin.value && data.assignment?.history?.some((assignment) => assignment.status === 'similarity_review')) {
       const similarityResponse = await appFetch(`/api/app/reviews/similar-questions/${item.id}`, { headers: { Authorization: `Bearer ${token.value}` } })
       const similarityData = await similarityResponse.json().catch(() => ({}))
+      if (detailSeq !== requestDetailSeq) return
       if (similarityResponse.ok) {
         similarReview.value = similarityData.item
         similarResponseId.value = similarityData.item?.candidates?.[0]?.responseId || ''
@@ -417,11 +430,12 @@ async function openRequestDetail(item, { refresh = false } = {}) {
     const activityResponse = await appFetch(`/api/app/requests/${item.id}/activity`, { headers: { Authorization: `Bearer ${token.value}` } })
     const activityData = await activityResponse.json().catch(() => ({}))
     if (!activityResponse.ok) throw new Error(activityData.error || 'No se pudo cargar la actividad de la solicitud.')
+    if (detailSeq !== requestDetailSeq) return
     requestDetail.value.activity = activityData.items || []
   } catch (detailError) {
-    requestDetailError.value = detailError.message
+    if (detailSeq === requestDetailSeq) requestDetailError.value = detailError.message
   } finally {
-    requestDetailLoading.value = false
+    if (detailSeq === requestDetailSeq) requestDetailLoading.value = false
   }
 }
 
@@ -631,6 +645,9 @@ async function assignRequestExpert() {
 }
 
 function closeRequestDetail() {
+  requestDetailSeq += 1
+  requestDetailId.value = ''
+  requestDetailLoading.value = false
   requestDetail.value = null
   requestDetailError.value = ''
 }
@@ -640,6 +657,7 @@ let clientDetailRequestSeq = 0
 async function openClientDetail(client) {
   const clientId = client?.id
   if (!clientId) return
+  closeRequestDetail()
   const requestSeq = ++clientDetailRequestSeq
   clientDetailId.value = clientId
   selectedClient.value = null
@@ -837,7 +855,7 @@ async function login() {
   error.value = ''
   loading.value = true
   try {
-    const response = await fetch('/api/app/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(form.value) })
+    const response = await fetch('/api/app/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...form.value, turnstileToken: turnstileToken.value }) })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'No se pudo iniciar sesión.')
     token.value = data.token
@@ -846,6 +864,39 @@ async function login() {
     localStorage.setItem('operationsUser', JSON.stringify(data.user))
     await loadDashboard()
   } catch (loginError) { error.value = loginError.message } finally { loading.value = false }
+}
+
+function removeTurnstile() {
+  if (turnstileWidgetId !== null && typeof window.turnstile?.remove === 'function') window.turnstile.remove(turnstileWidgetId)
+  turnstileWidgetId = null
+  turnstileToken.value = ''
+}
+
+async function initializeTurnstile() {
+  turnstileLoading.value = true
+  turnstileError.value = ''
+  turnstileEnabled.value = false
+  removeTurnstile()
+  try {
+    const config = await loadTurnstileConfig()
+    if (!config.enabled) return
+    turnstileEnabled.value = true
+    await loadTurnstileScript()
+    if (!turnstileContainer.value) throw new Error('container')
+    turnstileWidgetId = window.turnstile.render(turnstileContainer.value, {
+      sitekey: config.siteKey,
+      action: 'operations_login',
+      theme: 'light',
+      callback: (tokenValue) => { turnstileToken.value = tokenValue; turnstileError.value = '' },
+      'expired-callback': () => { turnstileToken.value = '' },
+      'error-callback': () => { turnstileToken.value = ''; turnstileError.value = tx('No se pudo cargar la verificación. Intenta de nuevo.'); return true },
+    })
+  } catch {
+    turnstileEnabled.value = true
+    turnstileError.value = tx('No se pudo cargar la verificación. Intenta de nuevo.')
+  } finally {
+    turnstileLoading.value = false
+  }
 }
 async function logout() {
   await fetch('/api/app/logout', { method: 'POST', headers: { Authorization: `Bearer ${token.value}` } }).catch(() => {})
@@ -877,17 +928,17 @@ async function restoreSession() {
 }
 
 watch(locale, (value) => { document.documentElement.lang = localeTag(value) }, { immediate: true })
-onMounted(restoreSession)
+onMounted(() => { restoreSession(); if (!token.value) initializeTurnstile() })
 </script>
 
 <template>
   <main v-if="sessionChecking" class="operations-loading" aria-live="polite">{{ tx('Verificando sesión…') }}</main>
   <main v-else-if="!isAuthenticated" class="operations-login">
     <section class="login-showcase"><div class="showcase-top"><img class="brand-logo" :src="logoUrl" alt="Cortés Rodríguez Asesores" /><span>{{ tx('Plataforma operativa') }}</span><LanguageToggle :model-value="locale" @update:model-value="setLocale" /></div><div class="showcase-copy"><p class="eyebrow eyebrow-light">{{ tx('Centro de operaciones') }}</p><h1>{{ tx('Todo el control de tus operaciones, en un solo lugar.') }}</h1><p>{{ tx('Gestiona clientes, solicitudes y documentos con la claridad que tu equipo necesita para avanzar.') }}</p></div><div class="showcase-footer"><span class="status-dot"></span> {{ tx('Sistema operativo · Entorno dev') }}</div></section>
-    <section class="operations-login-panel"><div class="login-form-wrap"><img class="brand-logo brand-logo-login" :src="logoUrl" alt="Cortés Rodríguez Asesores" /><p class="eyebrow">{{ tx('Acceso seguro') }}</p><h2>{{ tx('Bienvenido de nuevo') }}</h2><p class="login-description">{{ tx('Ingresa con tus credenciales para acceder al espacio de trabajo.') }}</p><LanguageToggle :model-value="locale" @update:model-value="setLocale" /><form @submit.prevent="login"><label>{{ tx('Correo electrónico') }}<input v-model="form.email" type="email" autocomplete="username" placeholder="name@company.com" required /></label><label>{{ tx('Contraseña') }}<input v-model="form.password" type="password" autocomplete="current-password" placeholder="••••••••" required /></label><p v-if="error" class="operations-error" role="alert">{{ error }}</p><button class="primary-button" type="submit" :disabled="loading">{{ loading ? tx('Ingresando…') : tx('Ingresar al panel') }} <span>→</span></button></form><p class="login-help">{{ tx('Si tienes problemas para ingresar, contacta al administrador del sistema.') }}</p></div></section>
+    <section class="operations-login-panel"><div class="login-form-wrap"><img class="brand-logo brand-logo-login" :src="logoUrl" alt="Cortés Rodríguez Asesores" /><p class="eyebrow">{{ tx('Acceso seguro') }}</p><h2>{{ tx('Bienvenido de nuevo') }}</h2><p class="login-description">{{ tx('Ingresa con tus credenciales para acceder al espacio de trabajo.') }}</p><LanguageToggle :model-value="locale" @update:model-value="setLocale" /><form @submit.prevent="login"><label>{{ tx('Correo electrónico') }}<input v-model="form.email" type="email" autocomplete="username" placeholder="name@company.com" required /></label><label>{{ tx('Contraseña') }}<input v-model="form.password" type="password" autocomplete="current-password" placeholder="••••••••" required /></label><div v-if="turnstileEnabled" class="login-turnstile"><div ref="turnstileContainer"></div><small v-if="turnstileError" class="operations-error" role="alert">{{ turnstileError }}</small></div><p v-if="error" class="operations-error" role="alert">{{ error }}</p><button class="primary-button" type="submit" :disabled="loading || turnstileLoading">{{ loading ? tx('Ingresando…') : tx('Ingresar al panel') }} <span>→</span></button></form><p class="login-help">{{ tx('Si tienes problemas para ingresar, contacta al administrador del sistema.') }}</p></div></section>
   </main>
 
-  <OperationsShell v-else :menu-items="shellMenuItems" :active-page="activeMenu" :current-page="tx(currentMenu?.label || '')" :locale="locale" :user-name="user.name || ''" :user-role="tx(user.roles?.[0] || 'Usuario')" :menu-label="tx('Menú principal')" :secondary-menu-label="tx('Administración')" :logout-label="tx('Cerrar sesión')" :search-placeholder="tx('Buscar en la plataforma...')" @select="selectMenu" @logout="logout" @update:locale="setLocale">
+  <OperationsShell v-else :detail-open="detailOpen" :show-search="false" :menu-items="shellMenuItems" :active-page="activeMenu" :current-page="tx(currentMenu?.label || '')" :locale="locale" :user-name="user.name || ''" :user-role="tx(user.roles?.[0] || 'Usuario')" :menu-label="tx('Menú principal')" :secondary-menu-label="tx('Administración')" :logout-label="tx('Cerrar sesión')" :search-placeholder="tx('Buscar en la plataforma...')" @close-detail="closeRequestDetail(); closeClientDetail()" @select="selectMenu" @logout="logout" @update:locale="setLocale">
     <template #topbar-actions><NotificationBell :token="token" :locale="locale" @open="openNotification" @request-updated="refreshRequestViews" /><div class="avatar">{{ user.name?.slice(0, 2).toUpperCase() }}</div></template>
       <div v-if="activeMenu === 'Inicio'" class="dashboard-view"><div class="dashboard-heading"><div><p class="eyebrow">{{ todayLabel }}</p><h1>{{ locale === 'en' ? 'Good morning,' : 'Buenos días,' }} {{ user.name?.split(' ')[0] }} <span>✦</span></h1><p>{{ tx(isAgent ? 'Este es el resumen de tus solicitudes.' : isExpert ? 'Este es el resumen de tus solicitudes asignadas.' : 'Este es el resumen de lo que está sucediendo hoy.') }}</p></div><button type="button" class="secondary-button">⌕&nbsp; {{ tx('Ver actividad') }}</button></div>
         <div v-if="dashboardLoading" class="module-state panel dashboard-state" aria-live="polite">{{ tx('Cargando dashboard…') }}</div>
@@ -900,15 +951,30 @@ onMounted(restoreSession)
       </div>
       <section v-else-if="activeMenu === 'Clientes'" class="module-view">
         <div class="module-heading"><div><p class="eyebrow">{{ tx('Directorio operativo') }}</p><h1>{{ tx('Clientes') }}</h1><p>{{ tx('Personas y empresas que han registrado solicitudes.') }}</p></div><button type="button" class="secondary-button compact" @click="selectMenu({ label: 'Clientes' })">↻ {{ tx('Actualizar') }}</button></div>
-        <form class="module-search" @submit.prevent="searchModule('Clientes')"><span>⌕</span><input v-model="clientSearch" type="search" :placeholder="tx('Buscar por nombre...')" /><button type="submit">{{ tx('Buscar') }}</button></form>
-        <div v-if="moduleLoading" class="module-state panel">{{ tx('Cargando clientes…') }}</div><div v-else-if="moduleError" class="module-state module-state-error panel">{{ tx(moduleError) }}</div><ListView v-else :locale="locale" :title="tx('Clientes registrados')" :description="tx('Personas y empresas que han registrado solicitudes.')" :count="clientPagination.totalItems" :page="clientPagination.page" :total-pages="clientPagination.totalPages" :empty="!clients.length" :empty-text="tx('No encontramos clientes con ese criterio.')" @previous="changePage('Clientes', clientPagination.page - 1)" @next="changePage('Clientes', clientPagination.page + 1)"><template #columns><th>{{ tx('Cliente') }}</th><th>{{ tx('Solicitudes') }}</th><th>{{ tx('Registro') }}</th><th>{{ tx('Identificador') }}</th></template><template #rows><tr v-for="client in clients" :key="client.id"><td><div class="table-person"><span class="avatar avatar-table">{{ client.fullName.slice(0, 2).toUpperCase() }}</span><button type="button" class="client-link" @click="openClientDetail(client)">{{ client.fullName }}</button></div></td><td><span class="count-badge">{{ client.requestCount }}</span></td><td>{{ formatDate(client.createdAt) }}</td><td class="muted-cell">{{ client.id.slice(0, 8) }}…</td></tr></template></ListView>
+
+        <div v-if="moduleLoading" class="module-state panel">{{ tx('Cargando clientes…') }}</div><div v-else-if="moduleError" class="module-state module-state-error panel">{{ tx(moduleError) }}</div><ListView v-else :compact="detailOpen" :locale="locale" :page="clientPagination.page" :total-pages="clientPagination.totalPages" :empty="!clients.length" :empty-text="tx('No encontramos clientes con ese criterio.')" @previous="changePage('Clientes', clientPagination.page - 1)" @next="changePage('Clientes', clientPagination.page + 1)"><template #toolbar><div class="workspace-search-row"><form class="module-search" @submit.prevent="searchModule('Clientes')"><span>⌕</span><input v-model="clientSearch" :aria-label="tx('Buscar por nombre...')" type="search" :placeholder="tx('Buscar por nombre...')" /><button type="submit">{{ tx('Buscar') }}</button></form><span class="workspace-result-count">{{ clientPagination.totalItems }} {{ locale === 'en' ? 'clients' : 'clientes' }}</span></div></template><template #columns><th>{{ tx('Cliente') }}</th><th>{{ tx('Solicitudes') }}</th><th class="list-view-secondary">{{ tx('Registro') }}</th><th class="list-view-secondary">{{ tx('Identificador') }}</th></template><template #rows><tr v-for="client in clients" :key="client.id" :class="{ 'is-selected': clientDetailId === client.id }"><td><div class="table-person"><span class="avatar avatar-table">{{ client.fullName.slice(0, 2).toUpperCase() }}</span><button type="button" class="client-link" @click="openClientDetail(client)">{{ client.fullName }}</button></div></td><td><span class="count-badge">{{ client.requestCount }}</span></td><td class="list-view-secondary">{{ formatDate(client.createdAt) }}</td><td class="muted-cell list-view-secondary">{{ client.id.slice(0, 8) }}…</td></tr></template></ListView>
       </section>
       <ExpertRequestsPanel v-else-if="activeMenu === 'Solicitudes' && isExpert" :token="token" :locale="locale" :open-request-id="notificationRequestId" :refresh-key="expertRequestRefreshKey" @request-opened="notificationRequestId = ''" />
       <section v-else-if="activeMenu === 'Solicitudes'" class="module-view">
-        <div class="module-heading"><div><p class="eyebrow">{{ tx('Seguimiento operativo') }}</p><h1>{{ tx('Solicitudes') }}</h1><p>{{ tx('Consulta el estado y los datos de cada requerimiento recibido.') }}</p></div><button type="button" class="secondary-button compact" @click="selectMenu({ label: 'Solicitudes' })">↻ {{ tx('Actualizar') }}</button></div>
-        <div v-if="isAdmin" class="security-tabs request-tabs" role="tablist" aria-label="Vista de solicitudes"><button type="button" role="tab" :aria-selected="requestTab === 'all'" :class="{ active: requestTab === 'all' }" @click="setRequestTab('all')">{{ tx('Todas') }}</button><button type="button" role="tab" :aria-selected="requestTab === 'assigned'" :class="{ active: requestTab === 'assigned' }" @click="setRequestTab('assigned')">{{ tx('Asignadas') }}</button></div>
-        <form class="module-search" @submit.prevent="searchModule('Solicitudes')"><span>⌕</span><input v-model="requestSearch" type="search" :placeholder="tx('Buscar por referencia, cliente, servicio o estado...')" /><button type="submit">{{ tx('Buscar') }}</button></form><div class="advanced-filter-toolbar"><button type="button" class="secondary-button compact" @click="requestFiltersOpen = !requestFiltersOpen">⚙ {{ tx('Filtros avanzados') }}</button><span v-if="requestFilters.status || requestFilters.serviceType || requestFilters.source || requestFilters.agentId || requestFilters.unassignedExpertOnly || requestFilters.dateFrom || requestFilters.dateTo" class="filter-active-note">{{ tx('Filtros activos') }}</span></div><div v-if="requestFiltersOpen" class="advanced-filters panel"><label>Estado<select v-model="requestFilters.status"><option value="">Todos</option><option value="pending">Pendiente</option><option value="in_review">En revisión</option><option value="in_progress">En gestión</option><option value="closed">Cerrada</option><option value="cancelled">Cancelada</option></select></label><label>Tipo de servicio<select v-model="requestFilters.serviceType"><option value="">Todos</option><option value="exportacion">Exportación</option><option value="importacion">Importación</option><option value="agente_carga">Agente de carga</option></select></label><label>Fuente<select v-model="requestFilters.source"><option value="">Todas</option><option value="direct_web">Página web</option><option value="agent_link">Agente</option><option v-if="isAdmin" value="admin_entry">{{ tx('Ingreso administrativo') }}</option></select></label><label v-if="user.permissions?.includes('users.manage')">Agente<select v-model="requestFilters.agentId"><option value="">Todos</option><option v-for="agent in requestAgents" :key="agent.id" :value="agent.id">{{ agent.name }}</option></select></label><label v-if="isAdmin">{{ tx('Experto') }}<select v-model="requestFilters.unassignedExpertOnly"><option value="">Todos</option><option value="true">{{ tx('Sin experto asignado') }}</option></select></label><label>Desde<input v-model="requestFilters.dateFrom" type="date" /></label><label>Hasta<input v-model="requestFilters.dateTo" type="date" /></label><div class="advanced-filter-actions"><button type="button" class="secondary-button compact" @click="clearRequestFilters">Limpiar</button><button type="button" class="primary-button compact" @click="searchModule('Solicitudes')">Aplicar filtros</button></div></div>
-        <div v-if="agentFormOpen" class="agent-request-card panel"><div class="panel-heading"><div><p class="eyebrow">{{ tx('Solicitud interna') }}</p><h2>{{ tx('Nueva solicitud sin cobro') }}</h2><p>{{ tx('Registra una solicitud de tu cliente y quedará asociada a tu usuario.') }}</p></div><button type="button" class="request-detail-close" @click="agentFormOpen = false">×</button></div><form class="agent-request-form" @submit.prevent="createAgentRequest"><label>{{ tx('Nombre completo') }}<input v-model="agentForm.fullName" required :placeholder="tx('Nombre del cliente')" /></label><label>{{ tx('Constitución legal') }}<select v-model="agentForm.legalEntityType" required><option value="" disabled>Selecciona una opción</option><option value="natural">Persona natural</option><option value="juridica">Persona jurídica</option></select></label><label>{{ tx('Correo electrónico') }}<input v-model="agentForm.email" type="email" placeholder="name@company.com" /></label><label>{{ tx('Teléfono') }}<input v-model="agentForm.phone" placeholder="+57 300 000 0000" /></label><label>{{ tx('WhatsApp') }}<input v-model="agentForm.whatsapp" placeholder="+57 300 000 0000" /></label><label>{{ tx('Tipo de servicio') }}<select v-model="agentForm.serviceType" required><option value="" disabled>Selecciona una opción</option><option value="exportacion">Exportación</option><option value="importacion">Importación</option><option value="agente_carga">Agente de carga</option></select></label><label>{{ tx('Tipo de producto') }}<select v-model="agentForm.productType" required><option value="" disabled>Selecciona una opción</option><option value="vehiculos">Vehículos</option><option value="mercancias">Mercancías</option></select></label><p v-if="agentFormError" class="request-error">{{ agentFormError }}</p><div class="form-actions"><button type="button" class="secondary-button compact" @click="agentFormOpen = false">Cancelar</button><button type="submit" class="primary-button" :disabled="agentFormLoading">{{ agentFormLoading ? 'Creando…' : 'Crear solicitud' }} <span>→</span></button></div></form></div><div v-if="moduleLoading" class="module-state panel">Cargando solicitudes…</div><div v-else-if="moduleError" class="module-state module-state-error panel">{{ tx(moduleError) }}</div><ListView v-else :locale="locale" :title="tx('Solicitudes')" :description="tx(requestTab === 'assigned' ? 'Solicitudes que ya tienen un experto asignado.' : 'Consulta el estado y los datos de cada requerimiento recibido.')" :count="requestPagination.totalItems" :page="requestPagination.page" :total-pages="requestPagination.totalPages" :empty="!requests.length" :empty-text="tx('No encontramos solicitudes con ese criterio.')" @previous="changePage('Solicitudes', requestPagination.page - 1)" @next="changePage('Solicitudes', requestPagination.page + 1)"><template #actions><button v-if="isAdmin" type="button" class="primary-button compact" @click="openAgentForm()">+ Crear solicitud</button></template><template #columns><th>{{ tx('Solicitud') }}</th><th>{{ tx('Servicio') }}</th><th>{{ tx('Producto') }}</th><th v-if="requestTab === 'assigned'">{{ tx('Experto') }}</th><th>{{ tx('Estado') }}</th><th>{{ tx('Pago') }}</th><th>{{ tx('Correos') }}</th><th>{{ tx('Fuente') }}</th><th>{{ tx('Agente') }}</th><th>{{ tx('Fecha') }}</th></template><template #rows><tr v-for="request in requests" :key="request.id" class="request-list-card"><td class="request-card-identity"><button class="request-link" type="button" @click="openRequestDetail(request)">{{ request.reference }}</button><button class="client-link" type="button" @click="openRequestDetail(request)">{{ request.clientName }}</button></td><td v-for="field in requestCardFields(request)" :key="field.label" class="request-card-meta"><span class="request-card-label">{{ field.label }}</span><span class="request-card-value">{{ field.value }}</span></td><td class="request-card-state request-card-state-request"><span class="request-card-label">{{ tx('Solicitud') }}</span><span :class="['status-pill', statusClass(request.status)]"><i></i>{{ labelValue(request.status) }}</span></td><td class="request-card-state request-card-state-payment"><span class="request-card-label">{{ tx('Pago') }}</span><span :class="['status-pill', request.payment ? statusClass(request.payment.status) : 'status-blue']"><i></i>{{ request.payment ? paymentLabel(request.payment.status) : request.paymentRequired ? tx('Sin iniciar') : tx('No requerido') }}</span></td><td class="request-card-state request-card-state-communication"><span class="request-card-label">{{ tx('Comunicación') }}</span><span :class="['status-pill', notificationClass(request.notificationStatus)]" :title="request.notificationStatus === 'opened' ? tx('El correo pudo cargarse automáticamente. Esto no confirma que alguien lo haya leído.') : ''"><i></i>{{ notificationLabel(request.notificationStatus) }}</span></td></tr></template></ListView>
+        <div class="module-heading"><div><p class="eyebrow">{{ tx('Seguimiento operativo') }}</p><h1>{{ tx('Solicitudes') }}</h1><p>{{ tx('Consulta el estado y los datos de cada requerimiento recibido.') }}</p></div><div class="module-heading-actions"><button type="button" class="secondary-button compact" @click="selectMenu({ label: 'Solicitudes' })">↻ {{ tx('Actualizar') }}</button><button v-if="isAdmin || isAgent" type="button" class="primary-button compact" @click="openAgentForm()">+ {{ tx('Crear solicitud') }}</button></div></div>
+
+        <div v-if="agentFormOpen" class="agent-request-card panel"><div class="panel-heading"><div><p class="eyebrow">{{ tx('Solicitud interna') }}</p><h2>{{ tx('Nueva solicitud sin cobro') }}</h2><p>{{ tx('Registra una solicitud de tu cliente y quedará asociada a tu usuario.') }}</p></div><button type="button" class="request-detail-close" @click="agentFormOpen = false">×</button></div><form class="agent-request-form" @submit.prevent="createAgentRequest"><label>{{ tx('Nombre completo') }}<input v-model="agentForm.fullName" required :placeholder="tx('Nombre del cliente')" /></label><label>{{ tx('Constitución legal') }}<select v-model="agentForm.legalEntityType" required><option value="" disabled>Selecciona una opción</option><option value="natural">Persona natural</option><option value="juridica">Persona jurídica</option></select></label><label>{{ tx('Correo electrónico') }}<input v-model="agentForm.email" type="email" placeholder="name@company.com" /></label><label>{{ tx('Teléfono') }}<input v-model="agentForm.phone" placeholder="+57 300 000 0000" /></label><label>{{ tx('WhatsApp') }}<input v-model="agentForm.whatsapp" placeholder="+57 300 000 0000" /></label><label>{{ tx('Tipo de servicio') }}<select v-model="agentForm.serviceType" required><option value="" disabled>Selecciona una opción</option><option value="exportacion">Exportación</option><option value="importacion">Importación</option><option value="agente_carga">Agente de carga</option></select></label><label>{{ tx('Tipo de producto') }}<select v-model="agentForm.productType" required><option value="" disabled>Selecciona una opción</option><option value="vehiculos">Vehículos</option><option value="mercancias">Mercancías</option></select></label><p v-if="agentFormError" class="request-error">{{ agentFormError }}</p><div class="form-actions"><button type="button" class="secondary-button compact" @click="agentFormOpen = false">Cancelar</button><button type="submit" class="primary-button" :disabled="agentFormLoading">{{ agentFormLoading ? 'Creando…' : 'Crear solicitud' }} <span>→</span></button></div></form></div><div v-if="moduleLoading" class="module-state panel">Cargando solicitudes…</div><div v-else-if="moduleError" class="module-state module-state-error panel">{{ tx(moduleError) }}</div><ListView v-else :compact="detailOpen" :locale="locale" :page="requestPagination.page" :total-pages="requestPagination.totalPages" :empty="!requests.length" :empty-text="tx('No encontramos solicitudes con ese criterio.')" @previous="changePage('Solicitudes', requestPagination.page - 1)" @next="changePage('Solicitudes', requestPagination.page + 1)"><template #toolbar><div v-if="isAdmin" class="security-tabs request-tabs" role="tablist" aria-label="Vista de solicitudes"><button type="button" role="tab" :aria-selected="requestTab === 'all'" :class="{ active: requestTab === 'all' }" @click="setRequestTab('all')">{{ tx('Todas') }}</button><button type="button" role="tab" :aria-selected="requestTab === 'assigned'" :class="{ active: requestTab === 'assigned' }" @click="setRequestTab('assigned')">{{ tx('Asignadas') }}</button></div>
+        <div class="workspace-search-row"><form class="module-search" @submit.prevent="searchModule('Solicitudes')"><span>⌕</span><input v-model="requestSearch" :aria-label="tx('Buscar por referencia, cliente, servicio o estado...')" type="search" :placeholder="tx('Buscar por referencia, cliente, servicio o estado...')" /><button type="submit">{{ tx('Buscar') }}</button></form><span class="workspace-result-count">{{ requestPagination.totalItems }} {{ locale === 'en' ? 'requests' : 'solicitudes' }}</span></div><div class="advanced-filter-toolbar"><button type="button" class="secondary-button compact" :aria-expanded="requestFiltersOpen" aria-controls="request-advanced-filters" @click="requestFiltersOpen = !requestFiltersOpen">⚙ {{ tx('Filtros avanzados') }}</button><span v-if="requestFilters.status || requestFilters.serviceType || requestFilters.source || requestFilters.agentId || requestFilters.unassignedExpertOnly || requestFilters.dateFrom || requestFilters.dateTo" class="filter-active-note">{{ tx('Filtros activos') }}</span></div><div v-if="requestFiltersOpen" id="request-advanced-filters" class="advanced-filters panel"><label>Estado<select v-model="requestFilters.status"><option value="">Todos</option><option value="pending">Pendiente</option><option value="in_review">En revisión</option><option value="in_progress">En gestión</option><option value="closed">Cerrada</option><option value="cancelled">Cancelada</option></select></label><label>Tipo de servicio<select v-model="requestFilters.serviceType"><option value="">Todos</option><option value="exportacion">Exportación</option><option value="importacion">Importación</option><option value="agente_carga">Agente de carga</option></select></label><label>Fuente<select v-model="requestFilters.source"><option value="">Todas</option><option value="direct_web">Página web</option><option value="agent_link">Agente</option><option v-if="isAdmin" value="admin_entry">{{ tx('Ingreso administrativo') }}</option></select></label><label v-if="user.permissions?.includes('users.manage')">Agente<select v-model="requestFilters.agentId"><option value="">Todos</option><option v-for="agent in requestAgents" :key="agent.id" :value="agent.id">{{ agent.name }}</option></select></label><label v-if="isAdmin">{{ tx('Experto') }}<select v-model="requestFilters.unassignedExpertOnly"><option value="">Todos</option><option value="true">{{ tx('Sin experto asignado') }}</option></select></label><label>Desde<input v-model="requestFilters.dateFrom" type="date" /></label><label>Hasta<input v-model="requestFilters.dateTo" type="date" /></label><div class="advanced-filter-actions"><button type="button" class="secondary-button compact" @click="clearRequestFilters">Limpiar</button><button type="button" class="primary-button compact" @click="searchModule('Solicitudes')">Aplicar filtros</button></div></div></template>
+          <template #columns>
+            <th>{{ tx('Solicitud') }} / {{ tx('Cliente') }}</th><th class="list-view-secondary">{{ tx('Servicio') }}</th><th>{{ tx('Estado') }}</th><th class="list-view-secondary">{{ tx('Pago') }}</th><th class="list-view-secondary">{{ tx('Comunicación') }}</th><th class="list-view-secondary">{{ tx('Fuente') }} / {{ tx('Agente') }}</th><th class="list-view-secondary">{{ tx('Fecha') }}</th><th><span class="sr-only">{{ tx('Ver solicitud') }}</span></th>
+          </template>
+          <template #rows>
+            <tr v-for="request in requests" :key="request.id" :class="{ 'is-selected': requestDetailId === request.id }">
+              <td class="request-identity"><button :id="`request-reference-${request.id}`" class="request-link" type="button" @click="openRequestDetail(request)">{{ request.reference }}</button><button v-if="canReadClients && request.clientId" class="client-link" type="button" @click="openClientDetail({ id: request.clientId })">{{ request.clientName }}</button><span v-else class="request-client-name">{{ request.clientName }}</span></td>
+              <td class="list-view-secondary"><span>{{ labelValue(request.serviceType) }}</span><small class="request-cell-secondary">{{ labelValue(request.productType) }}</small><small v-if="requestTab === 'assigned'" class="request-cell-secondary">{{ request.expertName || tx('Sin nombre') }}</small></td>
+              <td><span :class="['status-pill', statusClass(request.status)]"><i></i>{{ labelValue(request.status) }}</span></td>
+              <td class="list-view-secondary"><span :class="['status-pill', request.payment ? statusClass(request.payment.status) : 'status-blue']"><i></i>{{ request.payment ? paymentLabel(request.payment.status) : request.paymentRequired ? tx('Sin iniciar') : tx('No requerido') }}</span></td>
+              <td class="list-view-secondary"><span :class="['status-pill', notificationClass(request.notificationStatus)]" :title="request.notificationStatus === 'opened' ? tx('El correo pudo cargarse automáticamente. Esto no confirma que alguien lo haya leído.') : ''"><i></i>{{ notificationLabel(request.notificationStatus) }}</span></td>
+              <td class="list-view-secondary">{{ sourceLabel(request.source) }}<small class="request-cell-secondary">{{ agentLabel(request) }}</small></td>
+              <td class="list-view-secondary request-date">{{ formatDate(request.createdAt) }}</td>
+              <td><button type="button" class="request-row-open" :aria-label="locale === 'en' ? 'Open detail' : 'Abrir detalle'" :aria-describedby="`request-reference-${request.id}`" :aria-expanded="requestDetailId === request.id" @click="openRequestDetail(request)">›</button></td>
+            </tr>
+          </template></ListView>
       </section>
       <SecurityPanel v-else-if="activeMenu === 'Usuarios y roles'" :token="token" :locale="locale" />
       <section v-else-if="false && activeMenu === 'Usuarios y roles'" class="module-view security-view">
@@ -930,15 +996,22 @@ onMounted(restoreSession)
         <p v-if="notificationNotice" class="security-notice">{{ notificationNotice }}</p><p v-if="notificationError" class="request-error">{{ notificationError }}</p><div v-if="notificationLoading" class="module-state panel">Cargando configuración…</div><template v-else><form class="panel security-form service-config-form" @submit.prevent="saveServiceConfig"><div class="panel-heading"><div><h2>Valor del servicio</h2><p>Este valor se mostrará al cliente antes de enviar la solicitud.</p></div><span class="metric-icon tone-blue">$</span></div><label>Servicio<input :value="serviceConfig.name" type="text" readonly /></label><div class="service-price-fields"><label>Valor a pagar<input v-model.number="serviceConfig.amount" type="number" min="0" step="1" required /></label><label>Moneda<select v-model="serviceConfig.currency"><option value="COP">COP</option><option value="USD">USD</option></select></label></div><button type="submit" class="primary-button">Guardar valor <span>→</span></button></form><div class="notification-info"><span class="metric-icon tone-blue">✉</span><p>El evento <strong>Pago aprobado</strong> utilizará estas reglas cuando conectemos el webhook de Mercado Pago. El remitente y la API de correo seguirán configurándose por entorno.</p></div><div class="security-grid"><form class="panel security-form" @submit.prevent="createNotificationRecipient"><div class="panel-heading"><div><h2>Agregar destinatario</h2><p>Correo que podrá recibir notificaciones.</p></div><span class="metric-icon tone-blue">@</span></div><label>Nombre<input v-model="recipientForm.name" type="text" placeholder="Equipo de operaciones" required /></label><label>Correo electrónico<input v-model="recipientForm.email" type="email" placeholder="operaciones@empresa.com" required /></label><label>Tipo de copia<select v-model="recipientForm.recipientType"><option value="to">Para</option><option value="cc">Copia (CC)</option><option value="bcc">Copia oculta (CCO)</option></select></label><button type="submit" class="primary-button">Guardar destinatario <span>→</span></button></form><article class="panel security-list"><div class="panel-heading"><div><h2>Destinatarios configurados</h2><p>{{ notificationRecipients.length }} correos disponibles.</p></div></div><div v-if="!notificationRecipients.length" class="empty-row">Aún no hay destinatarios.</div><div v-for="recipient in notificationRecipients" :key="recipient.id" class="security-list-item"><div class="avatar avatar-table">@</div><div><strong>{{ recipient.name }}</strong><span>{{ recipient.email }}</span></div><div class="security-item-meta"><span class="security-status">{{ recipient.recipientType.toUpperCase() }}</span><small>{{ recipient.active ? 'Activo' : 'Inactivo' }}</small></div></div></article></div><form class="panel security-form rule-form" @submit.prevent="createNotificationRule"><div class="panel-heading"><div><h2>Nueva regla de notificación</h2><p>Relaciona un evento con un tipo de servicio y sus destinatarios.</p></div><span class="metric-icon tone-violet">↗</span></div><div class="rule-form-fields"><label>Nombre de la regla<input v-model="ruleForm.name" type="text" placeholder="Pago aprobado - Importaciones" required /></label><label>Evento<select v-model="ruleForm.eventCode"><option value="payment_approved">Pago aprobado</option><option value="payment_rejected">Pago rechazado</option><option value="request_created">Solicitud creada</option><option value="status_changed">Cambio de estado</option></select></label><label>Tipo de servicio<select v-model="ruleForm.serviceType"><option value="all">Todos</option><option value="importacion">Importación</option><option value="exportacion">Exportación</option><option value="agente_carga">Agente de carga</option></select></label></div><fieldset class="permission-picker recipient-picker"><legend>Destinatarios de la regla</legend><label v-for="recipient in notificationRecipients" :key="recipient.id" class="permission-option"><input v-model="ruleForm.recipientIds" type="checkbox" :value="recipient.id" /><span><strong>{{ recipient.name }}</strong><small>{{ recipient.email }}</small></span></label><small v-if="!notificationRecipients.length" class="empty-inline">Agrega destinatarios antes de crear una regla.</small></fieldset><button type="submit" class="primary-button">Guardar regla <span>→</span></button></form><article class="panel security-list notification-rules"><div class="panel-heading"><div><h2>Reglas activas</h2><p>Configuración que consultará el flujo de pagos.</p></div></div><div v-if="!notificationRules.length" class="empty-row">Aún no hay reglas configuradas.</div><div v-for="rule in notificationRules" :key="rule.id" class="security-list-item"><div class="metric-icon tone-violet">↗</div><div><strong>{{ rule.name }}</strong><span>{{ rule.eventCode }} · {{ rule.serviceType }}</span></div><div class="security-item-meta"><span class="security-status">{{ rule.active ? 'Activa' : 'Inactiva' }}</span><small>{{ rule.recipients.length }} destinatario(s)</small></div></div></article></template>
       </section>
       <div v-else class="empty-module panel"><span class="metric-icon tone-blue">{{ currentMenu?.icon }}</span><p class="eyebrow">Módulo operativo</p><h1>{{ currentMenu?.label }}</h1><p>Este módulo está habilitado para tu rol y será desarrollado en la siguiente fase.</p><button type="button" class="primary-button" @click="selectMenu({ label: 'Inicio' })">Volver al inicio <span>→</span></button></div>
-    <aside v-if="requestDetail || requestDetailLoading || requestDetailError" class="request-detail-backdrop" @click.self="closeRequestDetail">
-      <section class="request-detail-panel" aria-label="Detalle del cliente y solicitud">
-        <button class="request-detail-close" type="button" aria-label="Cerrar detalle" @click="closeRequestDetail">×</button>
+    <template #detail>
+    <aside v-if="requestDetailId" class="workspace-detail">
+      <section class="request-detail-panel" :aria-label="tx('Detalle de la solicitud')" @keydown.esc="closeRequestDetail">
+        <button type="button" class="workspace-back-link" @click="closeRequestDetail">← {{ locale === 'en' ? 'Back to list' : 'Volver al listado' }}</button>
+        <button class="request-detail-close" type="button" :aria-label="locale === 'en' ? 'Close detail' : 'Cerrar detalle'" @click="closeRequestDetail">×</button>
         <div v-if="requestDetailLoading && !requestDetail" class="module-state">Cargando detalle…</div>
-        <div v-else-if="requestDetailError && !requestDetail" class="module-state module-state-error">{{ requestDetailError }}</div>
+        <div v-else-if="requestDetailError && !requestDetail" class="module-state module-state-error" role="alert"><p>{{ requestDetailError }}</p><button type="button" class="secondary-button compact" @click="openRequestDetail({ id: requestDetailId })">{{ tx('Reintentar') }}</button></div>
         <template v-else-if="requestDetail">
-          <p class="eyebrow">Detalle de la solicitud</p>
+          <p class="eyebrow">{{ tx('Detalle de la solicitud') }}</p>
           <h2>{{ requestDetail.request.reference }}</h2>
-          <span :class="['status-pill', statusClass(requestDetail.request.status)]"><i></i>{{ labelValue(requestDetail.request.status) }}</span>
+          <p class="request-detail-client-context">{{ requestDetail.request.clientName }} · {{ requestDetail.request.serviceName }}</p>
+          <div class="detail-status-summary">
+            <div><small>{{ tx('Solicitud') }}</small><span :class="['status-pill', statusClass(requestDetail.request.status)]"><i></i>{{ labelValue(requestDetail.request.status) }}</span></div>
+            <div><small>{{ tx('Pago') }}</small><span :class="['status-pill', requestDetail.request.payment ? statusClass(requestDetail.request.payment.status) : 'status-blue']"><i></i>{{ requestDetail.request.payment ? paymentLabel(requestDetail.request.payment.status) : requestDetail.request.paymentRequired ? tx('Sin iniciar') : tx('No requerido') }}</span></div>
+            <div><small>{{ tx('Comunicación') }}</small><span :class="['status-pill', notificationClass(requestDetail.request.notificationStatus)]"><i></i>{{ notificationLabel(requestDetail.request.notificationStatus) }}</span></div>
+          </div>
           <div v-if="isAdmin && requestDetail.request.status === 'cotizacion'" class="request-detail-actions">
             <button type="button" class="primary-button compact" @click="requestDetailTab = 'responses'">Responder</button>
           </div>
@@ -949,11 +1022,12 @@ onMounted(restoreSession)
             <button type="button" :aria-pressed="requestDetailTab === 'expert'" @click="requestDetailTab = 'expert'">{{ tx('Experto') }}</button>
             <button type="button" :aria-pressed="requestDetailTab === 'responses'" @click="requestDetailTab = 'responses'">{{ tx('Respuestas') }}</button>
             <button type="button" :aria-pressed="requestDetailTab === 'activity'" @click="requestDetailTab = 'activity'">{{ tx('Actividad') }}</button>
-            <button type="button" :aria-pressed="requestDetailTab === 'history'" @click="requestDetailTab = 'history'">{{ tx('Historial') }}</button>
-            <button v-if="visibleAttachments.length" type="button" :aria-pressed="requestDetailTab === 'attachments'" @click="requestDetailTab = 'attachments'">{{ tx('Documentos') }} <span class="attachment-count">{{ visibleAttachments.length }}</span></button>
+            <button type="button" :aria-pressed="requestDetailTab === 'history'" @click="requestDetailTab = 'history'">{{ tx('Historial del cliente') }}</button>
+            <button v-if="canReadAttachments" type="button" :aria-pressed="requestDetailTab === 'attachments'" @click="requestDetailTab = 'attachments'">{{ tx('Documentos') }} <span class="attachment-count">{{ visibleAttachments.length }}</span></button>
           </nav>
           <p v-if="requestDetailNotice" class="security-notice" role="status">{{ requestDetailNotice }}</p>
-          <section v-if="requestDetailTab === 'overview'" class="detail-section"><h3>{{ tx('Pregunta del cliente') }}</h3><p class="request-question-text">{{ requestDetail.request.question || tx('No se registró una pregunta para esta solicitud.') }}</p></section>
+          <div v-if="requestDetailTab === 'overview' && requestNextStep" class="detail-next-step"><div><small>{{ locale === 'en' ? 'NEXT STEP' : 'SIGUIENTE PASO' }}</small><strong>{{ requestNextStep.label }}</strong><span v-if="requestDetail.assignment?.expertName">{{ tx('Experto') }}: {{ requestDetail.assignment.expertName }}</span></div><button type="button" class="request-link" @click="requestDetailTab = requestNextStep.tab">{{ locale === 'en' ? 'View' : 'Ver' }} →</button></div>
+          <section v-if="['overview', 'responses'].includes(requestDetailTab)" class="detail-section"><h3>{{ tx('Pregunta del cliente') }}</h3><p class="request-question-text">{{ requestDetail.request.question || tx('No se registró una pregunta para esta solicitud.') }}</p></section>
           <section v-if="requestDetailTab === 'expert' && isAdmin && similarReview" class="detail-section similar-review-in-detail"><h3>{{ tx('Coincidencia pendiente de validar') }}</h3><p>{{ tx('Se encontró una respuesta anterior parecida. Decide si sirve para este caso o deriva la solicitud a un experto.') }}</p>
             <article v-for="candidate in similarReview.candidates" :key="candidate.responseId" class="similar-review-candidate"><label><input v-model="similarResponseId" type="radio" :value="candidate.responseId" @change="similarAnswer = candidate.responseBody" /><span><strong>{{ candidate.sourceReference }} · {{ Math.round(candidate.score * 100) }}%</strong><small>{{ candidate.sharedTerms.join(', ') }}</small></span></label><p><strong>{{ tx('Pregunta anterior') }}:</strong> {{ candidate.sourceQuestion }}</p><p><strong>{{ tx('Respuesta anterior') }}:</strong> {{ candidate.responseBody }}</p></article>
             <p v-if="!similarReview.candidates.length" class="detail-empty">{{ tx('No hay respuestas disponibles para reutilizar. Asigna un experto para continuar.') }}</p>
@@ -961,7 +1035,7 @@ onMounted(restoreSession)
             <label v-if="similarResponseId" class="similar-review-answer">{{ tx('Nota para el cliente (opcional)') }}<textarea v-model="similarAdminNote" rows="2" maxlength="5000"></textarea></label>
             <div class="detail-response-actions"><button v-if="requestDetail.eligibleExperts?.length" type="button" class="secondary-button compact" :disabled="similarReviewSaving" @click="resolveSimilarRequest('forward')">{{ similarReviewSaving ? tx('Procesando…') : tx('Asignar experto aleatorio') }}</button><button type="button" class="primary-button compact" :disabled="similarReviewSaving || !similarResponseId || !similarAnswer.trim()" @click="resolveSimilarRequest('reuse')">{{ tx('Enviar respuesta al cliente') }}</button></div>
           </section>
-          <section v-show="requestDetailTab === 'overview'" class="detail-section"><h3>Datos del cliente</h3><dl class="detail-grid"><div><dt>Nombre completo</dt><dd>{{ requestDetail.request.clientName }}</dd></div><div><dt>Constitución legal</dt><dd>{{ labelValue(requestDetail.request.legalEntityType) }}</dd></div><div><dt>Correo</dt><dd>{{ requestDetail.request.email || 'No registrado' }}</dd></div><div><dt>Teléfono</dt><dd>{{ requestDetail.request.phone || 'No registrado' }}</dd></div><div><dt>WhatsApp</dt><dd>{{ requestDetail.request.whatsapp || 'No registrado' }}</dd></div><div><dt>Cliente desde</dt><dd>{{ formatDate(requestDetail.request.clientCreatedAt) }}</dd></div></dl></section>
+          <section v-show="requestDetailTab === 'overview'" class="detail-section"><div class="detail-section-heading"><h3>{{ tx('Datos del cliente') }}</h3><button v-if="canReadClients && requestDetail.request.clientId" type="button" class="request-link" @click="openClientDetail({ id: requestDetail.request.clientId })">{{ locale === 'en' ? 'View client' : 'Ver ficha' }} →</button></div><dl class="detail-grid"><div><dt>Nombre completo</dt><dd>{{ requestDetail.request.clientName }}</dd></div><div><dt>Constitución legal</dt><dd>{{ labelValue(requestDetail.request.legalEntityType) }}</dd></div><div><dt>Correo</dt><dd>{{ requestDetail.request.email || 'No registrado' }}</dd></div><div><dt>Teléfono</dt><dd>{{ requestDetail.request.phone || 'No registrado' }}</dd></div><div><dt>WhatsApp</dt><dd>{{ requestDetail.request.whatsapp || 'No registrado' }}</dd></div><div><dt>Cliente desde</dt><dd>{{ formatDate(requestDetail.request.clientCreatedAt) }}</dd></div></dl></section>
           <section v-show="requestDetailTab === 'overview'" class="detail-section"><h3>Datos de la operación</h3><dl class="detail-grid"><div><dt>Servicio</dt><dd>{{ requestDetail.request.serviceName }}</dd></div><div><dt>Tipo de servicio</dt><dd>{{ labelValue(requestDetail.request.serviceType) }}</dd></div><div><dt>Producto</dt><dd>{{ labelValue(requestDetail.request.productType) }}</dd></div><div><dt>Agente de carga</dt><dd>{{ requestDetail.request.freightAgent || 'No registrado' }}</dd></div><div><dt>Fuente</dt><dd>{{ requestDetail.request.source }}</dd></div><div><dt>Agente responsable</dt><dd>{{ agentLabel(requestDetail.request) }}</dd></div><div><dt>Creada</dt><dd>{{ formatDate(requestDetail.request.createdAt) }}</dd></div></dl></section>
           <section v-show="requestDetailTab === 'payment'" class="detail-section"><h3>Pago</h3><dl class="detail-grid" v-if="requestDetail.request.payment"><div><dt>Estado</dt><dd><span :class="['status-pill', statusClass(requestDetail.request.payment.status)]"><i></i>{{ paymentLabel(requestDetail.request.payment.status) }}</span></dd></div><div><dt>Referencia Mercado Pago</dt><dd>{{ requestDetail.request.payment.paymentId || 'Pendiente' }}</dd></div><div><dt>Preferencia</dt><dd>{{ requestDetail.request.payment.preferenceId || '—' }}</dd></div><div><dt>Valor USD</dt><dd>{{ (requestDetail.request.payment.usdAmountCents / 100).toFixed(2) }} USD</dd></div><div><dt>Valor COP</dt><dd>{{ (requestDetail.request.payment.copAmountCents / 100).toLocaleString('es-CO') }} COP</dd></div><div><dt>TRM</dt><dd>{{ requestDetail.request.payment.trm.toLocaleString('es-CO') }}</dd></div><div><dt>Actualizado</dt><dd>{{ formatDate(requestDetail.request.payment.updatedAt) }}</dd></div></dl><p v-else class="detail-empty">No se ha iniciado un pago para esta solicitud.</p><button v-if="isAdmin && requestDetail.request.paymentRequired" type="button" class="secondary-button compact" :disabled="paymentVerifying" @click="verifyRequestPayment">{{ paymentVerifying ? 'Verificando con Mercado Pago…' : 'Verificar pago' }}</button><p v-if="paymentVerificationResult" :class="['payment-diagnosis', paymentVerificationResult.error ? 'is-error' : '']">{{ paymentVerificationResult.error || paymentVerificationResult.message || paymentDiagnosisLabel(paymentVerificationResult.reasonCode) }}<template v-if="paymentVerificationResult.payment"> Estado: {{ paymentLabel(paymentVerificationResult.payment.status) }} · Recibido: {{ paymentVerificationResult.payment.currency }} {{ (paymentVerificationResult.payment.amountCents / 100).toLocaleString('es-CO') }}<template v-if="paymentVerificationResult.payment.expectedAmountCents != null"> · Esperado: COP {{ (paymentVerificationResult.payment.expectedAmountCents / 100).toLocaleString('es-CO') }}</template></template></p><div v-else-if="requestDetail.paymentDiagnostic" class="payment-diagnosis">Última verificación: {{ paymentDiagnosisLabel(requestDetail.paymentDiagnostic.reasonCode) }} · {{ formatDate(requestDetail.paymentDiagnostic.createdAt) }}<span v-if="requestDetail.paymentDiagnostic.paymentId"> · Pago {{ requestDetail.paymentDiagnostic.paymentId }}</span><span v-if="requestDetail.paymentDiagnostic.amountCents != null"> · {{ requestDetail.paymentDiagnostic.currency }} {{ (requestDetail.paymentDiagnostic.amountCents / 100).toLocaleString('es-CO') }}</span></div><p v-if="requestDetail.paymentNotification" class="payment-delivery-status">Correo del pago: {{ requestDetail.paymentNotification.status === 'sent' ? 'enviado a Resend' : requestDetail.paymentNotification.status === 'pending' ? `pendiente de reintento (${requestDetail.paymentNotification.attempts} intentos)` : requestDetail.paymentNotification.status === 'failed' ? 'requiere revisión administrativa' : 'en proceso' }}</p></section>
           <section v-if="isAdmin" v-show="requestDetailTab === 'expert'" class="detail-section"><h3>Asignación del experto</h3><p class="assignment-current">{{ requestDetail.assignment?.expertName ? `Asignada a ${requestDetail.assignment.expertName}` : 'En cola administrativa: todavía no hay experto asignado.' }}</p><div v-if="requestDetail.eligibleExperts?.length" class="assignment-controls"><label>Experto<select v-model="assignmentExpertId"><option value="" disabled>Selecciona un experto</option><option v-for="expert in requestDetail.eligibleExperts" :key="expert.id" :value="expert.id">{{ expert.name }}</option></select></label><button type="button" class="primary-button compact" :disabled="!assignmentExpertId || assignmentSaving || assignmentExpertId === requestDetail.assignment?.expertId" @click="assignRequestExpert">{{ assignmentSaving ? 'Asignando…' : requestDetail.assignment?.expertId ? 'Reasignar' : 'Asignar experto' }}</button></div><p v-else class="detail-empty">No hay expertos activos asociados a este tipo de consulta. La solicitud queda pendiente hasta que se configure uno.</p><ul v-if="requestDetail.assignment?.history?.length" class="assignment-history"><li v-for="item in requestDetail.assignment.history" :key="item.id"><strong>{{ item.expertName || 'Sin asignar' }}</strong><span>{{ item.status === 'failed' ? 'Sin expertos disponibles' : item.status === 'reassigned' ? 'Reasignada' : 'Asignada' }} · {{ formatDate(item.assignedAt) }}</span></li></ul></section>
@@ -970,12 +1044,13 @@ onMounted(restoreSession)
           <section v-show="requestDetailTab === 'activity'" class="detail-section"><h3>Notas internas</h3><form class="request-comment-form" @submit.prevent="addRequestInternalComment"><label for="request-internal-comment">Solo visible para el equipo operativo</label><textarea id="request-internal-comment" v-model="requestInternalComment" rows="3" maxlength="5000" placeholder="Escribe una nota interna…"></textarea><button class="secondary-button compact" type="submit" :disabled="requestCommentSaving || !requestInternalComment.trim()">{{ requestCommentSaving ? 'Guardando…' : 'Agregar nota' }}</button></form></section>
           <section v-show="requestDetailTab === 'activity'" class="detail-section"><h3>Actividad de la solicitud</h3><div v-if="requestActivityError" class="request-error" role="alert">{{ requestActivityError }}</div><ol class="request-activity-timeline"><li v-for="activity in requestDetail.activity || []" :key="activity.id" :class="{ 'activity-comment': activity.kind === 'internal_comment' }"><span class="activity-dot"></span><div><strong>{{ tx(activity.summary) }}</strong><p v-if="activity.body">{{ tx(activity.body) }}</p><small>{{ activity.actorName }} · {{ formatDate(activity.occurredAt) }}</small></div></li><li v-if="!(requestDetail.activity || []).length" class="activity-empty">No hay actividad registrada.</li></ol></section>
           <section v-show="requestDetailTab === 'history'" class="detail-section"><h3>Historial del cliente</h3><div class="request-history"><div v-for="historyItem in requestDetail.history" :key="historyItem.id" class="request-history-item"><div><strong>{{ historyItem.reference }}</strong><span>{{ labelValue(historyItem.serviceType) }} · {{ labelValue(historyItem.productType) }}</span></div><span :class="['status-pill', statusClass(historyItem.status)]"><i></i>{{ labelValue(historyItem.status) }}</span></div></div></section>
-          <section v-if="requestDetailTab === 'attachments' && (visibleAttachments.length || attachmentGaps.length)" class="detail-section attachments-section"><div class="panel-heading"><div><h3>{{ tx('Documentos adjuntos') }}</h3><p>{{ tx('Agrupados por categoría y estado. El permiso y la titularidad se validan en el servidor.') }}</p></div><span class="attachment-count">{{ visibleAttachments.length }}</span></div><div v-if="attachmentGaps.length" class="attachment-gaps"><h4>{{ tx('Documentos faltantes') }}</h4><ul><li v-for="gap in attachmentGaps" :key="gap.category || gap.code"><strong>{{ tx(gap.label || gap.labelEs || gap.label_es || gap.category) }}</strong><span>{{ tx('Faltan') }}: {{ Math.max(Number(gap.minFiles || gap.required || 1) - Number(gap.validatedCount || gap.validated_count || 0), 0) }}</span></li></ul></div><div v-for="group in attachmentGroups" :key="group.category" class="attachment-group"><h4>{{ group.category }}</h4><article v-for="attachment in group.items" :key="attachment.id" class="attachment-card"><div class="attachment-copy"><strong>{{ attachment.originalName || attachment.name || 'Documento sin nombre' }}</strong><span>{{ attachment.mimeType || attachment.mime_type || 'MIME no informado' }} · {{ attachment.sizeBytes ? `${Math.ceil(attachment.sizeBytes / 1024)} KB` : 'Tamaño no informado' }}</span></div><span :class="['status-pill', attachmentStatusClass(attachment)]"><i></i>{{ attachmentStatus(attachment) }}</span><button v-if="isDownloadableAttachment(attachment)" type="button" class="secondary-button compact" @click="downloadAttachment(attachment)">{{ tx('Descargar') }}</button><span v-else class="attachment-unavailable">{{ tx('No disponible') }}</span></article></div></section>
+          <section v-if="requestDetailTab === 'attachments' && canReadAttachments" class="detail-section attachments-section"><div class="panel-heading"><div><h3>{{ tx('Documentos adjuntos') }}</h3><p>{{ tx('Agrupados por categoría y estado. El permiso y la titularidad se validan en el servidor.') }}</p></div><span class="attachment-count">{{ visibleAttachments.length }}</span></div><p v-if="!visibleAttachments.length && !attachmentGaps.length" class="detail-empty">{{ locale === 'en' ? 'No documents attached.' : 'No hay documentos adjuntos.' }}</p><div v-if="attachmentGaps.length" class="attachment-gaps"><h4>{{ tx('Documentos faltantes') }}</h4><ul><li v-for="gap in attachmentGaps" :key="gap.category || gap.code"><strong>{{ tx(gap.label || gap.labelEs || gap.label_es || gap.category) }}</strong><span>{{ tx('Faltan') }}: {{ Math.max(Number(gap.minFiles || gap.required || 1) - Number(gap.validatedCount || gap.validated_count || 0), 0) }}</span></li></ul></div><div v-for="group in attachmentGroups" :key="group.category" class="attachment-group"><h4>{{ group.category }}</h4><article v-for="attachment in group.items" :key="attachment.id" class="attachment-card"><div class="attachment-copy"><strong>{{ attachment.originalName || attachment.name || 'Documento sin nombre' }}</strong><span>{{ attachment.mimeType || attachment.mime_type || 'MIME no informado' }} · {{ attachment.sizeBytes ? `${Math.ceil(attachment.sizeBytes / 1024)} KB` : 'Tamaño no informado' }}</span></div><span :class="['status-pill', attachmentStatusClass(attachment)]"><i></i>{{ attachmentStatus(attachment) }}</span><button v-if="isDownloadableAttachment(attachment)" type="button" class="secondary-button compact" @click="downloadAttachment(attachment)">{{ tx('Descargar') }}</button><span v-else class="attachment-unavailable">{{ tx('No disponible') }}</span></article></div></section>
         </template>
       </section>
     </aside>
-    <aside v-if="selectedClient || clientDetailLoading || clientDetailError" class="request-detail-backdrop" @click.self="closeClientDetail">
-      <section class="request-detail-panel client-detail-panel" :aria-label="tx('Ficha del cliente')">
+    <aside v-if="clientDetailId" class="workspace-detail">
+      <section class="request-detail-panel client-detail-panel" :aria-label="tx('Ficha del cliente')" @keydown.esc="closeClientDetail">
+        <button type="button" class="workspace-back-link" @click="closeClientDetail">← {{ locale === 'en' ? 'Back to list' : 'Volver al listado' }}</button>
         <button class="request-detail-close" type="button" :aria-label="tx('Cerrar ficha del cliente')" @click="closeClientDetail">×</button>
         <div v-if="clientDetailLoading" class="module-state" aria-live="polite">{{ tx('Cargando cliente…') }}</div>
         <div v-else-if="clientDetailError" class="module-state module-state-error" role="alert">
@@ -1025,6 +1100,7 @@ onMounted(restoreSession)
         </template>
       </section>
     </aside>
+    </template>
   </OperationsShell>
 </template>
 
@@ -1055,6 +1131,7 @@ onMounted(restoreSession)
 .sidebar-head{display:block}.mobile-menu-toggle{display:none}
 @media(max-width:720px){.operations-sidebar{padding:12px 14px 10px}.sidebar-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.sidebar-brand{margin:0}.mobile-menu-toggle{display:inline-flex;align-items:center;gap:8px;padding:8px 11px;border:1px solid rgba(255,255,255,.2);border-radius:7px;color:#d7e8f1;background:rgba(255,255,255,.06);font-size:11px;font-weight:800;cursor:pointer}.mobile-menu-toggle span:first-child{font-size:16px;line-height:1}.operations-sidebar nav{display:none;grid-template-columns:1fr;gap:3px;margin-top:12px}.operations-sidebar nav.open{display:grid}.operations-menu-item{min-height:39px;font-size:12px}.sidebar-profile{margin-top:12px;padding:10px 5px 0}}
 </style>
+
 
 
 <style scoped>
@@ -1098,46 +1175,6 @@ onMounted(restoreSession)
 <style>
 /* Keep operational text readable across admin, agent, reviewer, and expert roles. */
 .operations-shell { font-size: 14px; }
-.operations-shell .list-view-cards .list-view-table tr.request-list-card {
-  display:grid; grid-template-columns:repeat(6,minmax(0,1fr)) 220px;
-  grid-template-rows:auto auto auto; gap:0; padding:24px; background:#fff;
-  border-radius:14px; box-shadow:0 3px 12px #19304608;
-}
-.operations-shell .list-view-cards .list-view-table tr.request-list-card > td {
-  min-width:0; margin:0; border:0; padding:0; grid-area:auto;
-}
-.operations-shell .list-view-cards .list-view-table tr.request-list-card > td::before { display:none; }
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-identity {
-  grid-column:1 / 7; grid-row:1; display:flex; flex-direction:row; align-items:center;
-  flex-wrap:wrap; gap:16px 24px; padding:8px 20px 22px 0; border-bottom:1px solid #e2e9f0;
-}
-.operations-shell .request-card-identity .request-link {font-size:18px;font-weight:600;color:#173a55;overflow-wrap:anywhere}
-.operations-shell .request-card-identity .client-link {font-size:18px;font-weight:500;color:#243b53;padding-left:24px;border-left:1px solid #dce5ed}
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-meta {
-  grid-row:2 / 4; display:flex; justify-content:center; gap:7px; padding:22px 12px 10px 0;
-}
-.operations-shell .request-card-label {color:#78899b;font-size:12px;font-weight:400;line-height:1.4}
-.operations-shell .request-card-value {color:#304a62;font-size:14px;font-weight:400;line-height:1.5;overflow-wrap:anywhere}
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state {
-  grid-column:7; display:flex; gap:6px; padding:6px 0 10px 22px;border-left:1px solid #dce5ed;
-}
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state-request {grid-row:1}
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state-payment {grid-row:2}
-.operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state-communication {grid-row:3}
-.operations-shell .request-list-card .status-pill {align-self:flex-start;font-size:12px;font-weight:600;white-space:normal}
-@media(max-width:1050px){
- .operations-shell .list-view-cards .list-view-table tr.request-list-card {grid-template-columns:repeat(3,minmax(0,1fr)) 200px}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-identity {grid-column:1 / 4}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-meta {grid-row:auto}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state {grid-column:4}
-}
-@media(max-width:620px){
- .operations-shell .list-view-cards .list-view-table tr.request-list-card {grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;padding:18px}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-identity {grid-column:1 / -1;grid-row:1;padding:0 0 16px;gap:8px}
- .operations-shell .request-card-identity .client-link {padding-left:0;border:0;width:100%}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-meta {grid-column:auto;grid-row:auto;padding:0}
- .operations-shell .list-view-cards .list-view-table .request-list-card .request-card-state {grid-column:1 / -1;grid-row:auto;padding:12px 0 0;border-left:0;border-top:1px solid #e5eaf0}
-}
 .operations-shell .operations-menu-item { font-size: 14px; }
 .operations-shell .breadcrumb { font-size: 13px; }
 .operations-shell .sidebar-label { font-size: 11px; }
@@ -1198,4 +1235,67 @@ onMounted(restoreSession)
   .operations-shell .list-view-table td { font-size: 13px; }
   .operations-shell .list-view-table td::before { font-size: 12px; }
 }
+</style>
+
+<style scoped>
+.workspace-detail{min-width:0;width:100%}
+.workspace-detail .request-detail-panel{position:relative;width:100%;max-width:none;height:auto;min-height:calc(100dvh - 66px);overflow:visible;padding:28px 25px 40px;border:0;background:#fff;box-shadow:none}
+.workspace-detail .request-detail-panel:before{display:none}
+.workspace-detail .request-detail-panel h2{margin:8px 36px 10px 0;font-size:25px;overflow-wrap:anywhere;letter-spacing:-.03em;color:#182d3d}
+.workspace-detail .eyebrow{color:#137c80;font-size:10px}
+.workspace-detail .request-detail-close{top:24px;right:24px;display:grid;place-items:center;width:30px;height:30px;padding:0;font-weight:400;color:#0e4567}
+.request-detail-client-context{margin:0 0 20px;color:#687e90;font-size:12px;line-height:1.5}
+.detail-status-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:20px 0;padding:14px;border:1px solid #e6edf2;border-radius:7px;background:#f8fafc}
+.detail-status-summary>div{display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0}
+.detail-status-summary small{color:#687e90;font-size:11px}
+.detail-status-summary .status-pill{white-space:normal;line-height:1.4}
+.workspace-detail .request-detail-tabs{flex-wrap:wrap;overflow:visible;gap:0 6px;margin:0 -5px 22px}
+.workspace-detail .request-detail-tabs button{padding:12px 5px;font-size:12px;font-weight:500}
+.workspace-detail .detail-section{margin-top:24px;padding:24px 0 0;border:0;border-top:1px solid #dee6ed;border-radius:0;background:#fff}
+.workspace-detail .detail-section h3{font-size:15px;color:#182d3d}
+.workspace-detail .detail-grid{gap:20px}
+.workspace-detail .detail-grid dt{font-size:11px;font-weight:400;text-transform:none;letter-spacing:0;color:#687e90}
+.workspace-detail .detail-grid dd{font-size:13px;color:#182d3d}
+.detail-section-heading{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.detail-next-step{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px;border:1px solid #cfe7e8;border-radius:7px;background:#edf6f5}
+.detail-next-step>div{display:grid;gap:7px}.detail-next-step small{color:#137c80;font-size:9px;letter-spacing:.06em}.detail-next-step strong{font-size:13px;color:#182d3d}.detail-next-step span{font-size:12px;color:#687e90}
+.request-identity .request-link{display:block;color:#0e4567;font-size:14px;letter-spacing:.01em;overflow-wrap:anywhere}
+.request-identity .client-link,.request-client-name{display:block;margin-top:5px;color:#586a7a;font-size:12px}
+.request-cell-secondary{display:block;margin-top:5px;color:#687e90;font-size:11px}
+.request-date{max-width:140px;color:#687e90}
+.request-row-open{display:grid;place-items:center;min-width:30px;min-height:30px;border:0;border-radius:4px;color:#0e4567;background:transparent;font-size:24px;cursor:pointer}
+.request-row-open:hover{background:#eaf3f6}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+.module-view{margin-top:0;padding-top:0}.dashboard-view{padding-top:0}.module-heading{align-items:center;margin-bottom:24px}.module-heading h1{font-size:30px;letter-spacing:-.04em}.module-heading .eyebrow{color:#137c80;font-size:10px}.module-heading p:last-child{color:#586a7a;font-size:13px}
+.module-heading .secondary-button,.list-view .primary-button{min-height:38px;padding:0 12px;font-size:12px;font-weight:600;box-shadow:none;border-radius:6px}
+.list-view .module-search{display:flex;align-items:center;gap:8px;margin:0;background:#fff;border:1px solid #dee6ed;border-radius:6px;padding:0 10px;box-shadow:none}
+.list-view .module-search input{flex:1;min-width:0;min-height:39px;padding:0;border:0;font-size:12px;background:transparent;box-shadow:none}
+.list-view .module-search button{min-height:30px;padding:0 10px;border:0;border-radius:4px;background:#eaf3f6;color:#0e4567;font-size:12px}
+.list-view .request-tabs{gap:24px;margin:0 0 16px;border-bottom:1px solid #dee6ed}
+.list-view .request-tabs button{border-radius:0;background:transparent;padding:0 0 12px;border:0;border-bottom:2px solid transparent;font-size:12px}
+.list-view .request-tabs button.active{border-bottom-color:#0e4567;color:#0e4567;box-shadow:none}
+.list-view .advanced-filter-toolbar{margin:12px 0 0;flex-wrap:wrap}
+.list-view .advanced-filters{margin:14px 0 0;padding:16px;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));background:#fff;box-shadow:none}
+@media(max-width:720px){
+ .workspace-detail .request-detail-panel{min-height:calc(100dvh - 132px);padding:24px 18px 36px}
+ .workspace-detail .request-detail-panel h2{font-size:22px}
+ .detail-status-summary{gap:8px;padding:12px}.detail-status-summary .status-pill{font-size:10px}
+ .module-heading{align-items:flex-start;gap:12px;flex-wrap:wrap}
+ .module-heading h1{font-size:28px}.module-heading p:last-child{font-size:13px}
+ .request-date{max-width:none}
+}
+</style>
+
+<style scoped>
+.module-heading-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.module-heading-actions .primary-button{min-height:38px;padding:0 12px;box-shadow:none;font-size:12px;font-weight:600}
+.workspace-search-row{display:flex;align-items:center;gap:12px}
+.workspace-search-row .module-search{flex:1;min-width:0}
+.workspace-result-count{flex-shrink:0;color:#687e90;font-size:11px;white-space:nowrap}
+@media(max-width:620px){.workspace-search-row{align-items:stretch;flex-direction:column;gap:8px}.workspace-result-count{align-self:flex-end}}
+</style>
+
+<style scoped>
+.workspace-back-link{display:none;padding:0;margin:0 40px 24px 0;border:0;background:transparent;color:#0e4567;font:inherit;font-size:12px;cursor:pointer}
+@media(max-width:1100px){.workspace-back-link{display:block}}
 </style>

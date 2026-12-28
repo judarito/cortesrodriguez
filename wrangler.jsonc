@@ -1,6 +1,13 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "cortes-rodriguez-asesores",
+	"workers_dev": true,
+	"preview_urls": true,
+	"routes": [
+		{ "pattern": "cortesrodriguezasesores.com", "zone_name": "cortesrodriguezasesores.com", "custom_domain": true },
+		{ "pattern": "www.cortesrodriguezasesores.com", "zone_name": "cortesrodriguezasesores.com", "custom_domain": true }
+	],
+	"vars": { "PUBLIC_APP_URL": "https://cortesrodriguezasesores.com" },
 	"main": "worker/index.js",
 	"durable_objects": { "bindings": [{ "name": "APP_NOTIFICATION_HUB", "class_name": "NotificationHub" }] },
 	"migrations": [{ "tag": "notifications-hub-v1", "new_sqlite_classes": ["NotificationHub"] }],
@@ -15,7 +22,24 @@
 			"retry_delay": 60,
 			"dead_letter_queue": "cra-notification-events-dlq",
 			"max_concurrency": 5
+		}, {
+			"queue": "cra-notification-events-dlq",
+			"max_batch_size": 10,
+			"max_batch_timeout": 5,
+			"max_retries": 20,
+			"retry_delay": 60,
+			"dead_letter_queue": "cra-notification-events-dlq-storage-failures",
+			"max_concurrency": 1
 		}]
+	},
+	"observability": {
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1,
+			"invocation_logs": true,
+			"persist": true
+		}
 	},
 	"compatibility_date": "2026-05-13",
 	"flagship": [

@@ -50,32 +50,7 @@ body {
 .operations-shell .secondary-button:hover { background: #f7fafc; }
 .operations-shell .primary-button:disabled,
 .operations-shell .secondary-button:disabled { opacity: .55; cursor: not-allowed; }
-.operations-shell .list-view { width: 100%; min-width: 0; }
-.operations-shell .list-view-table { width: 100%; overflow-x: auto; }
-.operations-shell .list-view-table table { width: 100%; min-width: 980px; border-collapse: collapse; }
-.operations-shell .list-view-table th { padding: 0 10px 12px; color: #9aa5b3; font-size: 9px; font-weight: 700; text-align: left; white-space: nowrap; }
-.operations-shell .list-view-table td { padding: 13px 10px; border-top: 1px solid #f0f2f5; color: #687588; font-size: 10px; vertical-align: middle; }
-.operations-shell .list-view-table th:first-child,.operations-shell .list-view-table td:first-child { padding-left: 0; }
-.operations-shell .list-view-table .empty-row { padding: 40px 0 !important; text-align: center; }
-@media (max-width: 720px) {
-  .operations-shell .list-view-table { overflow: visible; }
-  .operations-shell .list-view-table table { display: block; min-width: 0; }
-  .operations-shell .list-view-table thead { display: none; }
-  .operations-shell .list-view-table tbody { display: grid; gap: 10px; }
-  .operations-shell .list-view-table tbody tr { display: grid; gap: 0; padding: 10px 12px; border: 1px solid #e5eaf0; border-radius: 9px; background: #fff; box-shadow: 0 3px 10px rgba(25,47,70,.035); }
-  .operations-shell .list-view-table tbody tr:has(td.empty-row) { display: block; padding: 20px 12px; border: 0; box-shadow: none; }
-  .operations-shell .list-view-table td { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; min-width: 0; padding: 8px 0; border-top: 1px solid #f0f2f5; text-align: right; white-space: normal; }
-  .operations-shell .list-view-table td:first-child { padding-left: 0; }
-  .operations-shell .list-view-table td:first-child { border-top: 0; }
-  .operations-shell .list-view-table td::before { flex: 0 0 34%; color: #98a2b3; content: attr(data-label); font-size: 9px; font-weight: 800; text-align: left; }
-  .operations-shell .list-view-table td.empty-row { display: block; padding: 20px 0 !important; border: 0; text-align: center; }
-  .operations-shell .list-view-table td.empty-row::before { display: none; }
-  .operations-shell .list-view-table td > * { max-width: 66%; }
-  .operations-shell .list-view-table td button { margin-left: auto; }
-  .operations-shell .list-view-skeleton-row { display: grid; grid-template-columns: 1fr; gap: 10px; padding: 16px 12px; border: 1px solid #e5eaf0; border-radius: 9px; background: #fff; }
-  .operations-shell .list-view-skeleton-row .skeleton-bar { width: 100%; }
-  .operations-shell .list-view-skeleton-row .skeleton-bar:nth-child(even) { width: 68%; }
-}
+/* ListView owns table, card and responsive listing styles. */
 .operations-shell .security-view input,.operations-shell .security-view select,.operations-shell .security-view textarea { min-height: 40px; padding: 8px 10px; border: 1px solid #d8e0ea; border-radius: 7px; color: #344b60; background: #fff; font: inherit; font-size: 11px; }
 .operations-shell .security-view label { display: grid; gap: 7px; color: #526174; font-size: 10px; font-weight: 700; }
 .operations-shell .security-view .primary-button,.operations-shell .security-view .secondary-button { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 13px; border-radius: 7px; font-size: 10px; font-weight: 800; cursor: pointer; white-space: nowrap; }
@@ -164,29 +139,7 @@ body {
 }
 .operations-shell .catalog-view .secondary-button:hover { background: #f7fafc; }
 .operations-shell .catalog-view .compact { min-height: 36px; }
-.operations-shell .catalog-view > .list-view {
-  margin-top: 16px;
-  padding: 20px 20px 4px;
-  border: 1px solid #e5eaf0;
-  border-radius: 10px;
-  background: #fff;
-  box-shadow: 0 4px 12px rgba(25,47,70,.025);
-}
-.operations-shell .catalog-view > .list-view + .list-view { margin-top: 16px; }
-.operations-shell .catalog-view .list-view-header h2 {
-  margin: 0 0 5px;
-  color: #223b53;
-  font-size: 14px;
-}
-.operations-shell .catalog-view .list-view-header p {
-  margin: 0;
-  color: #98a2b3;
-  font-size: 10px;
-}
-.operations-shell .catalog-view .list-view-summary { margin-bottom: 6px; }
-.operations-shell .catalog-view .list-view-table { margin-top: 20px; }
-.operations-shell .catalog-view .list-view-table th { padding-bottom: 12px; }
-.operations-shell .catalog-view .list-view-table td { padding-top: 14px; padding-bottom: 14px; }
+.operations-shell .catalog-view > .list-view { margin-top: 16px; }
 .operations-shell .catalog-view .list-view-table td strong { color: #344b60; font-size: 11px; }
 .operations-shell .catalog-view .list-view-table .muted-cell {
   display: inline-block;
@@ -359,7 +312,7 @@ img {
   top: 0;
   z-index: 20;
   display: grid;
-  grid-template-columns: auto 1fr auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: clamp(12px, 2vw, 20px);
   min-height: 128px;
@@ -1263,6 +1216,25 @@ h1 span {
   transform: translateY(-3px);
 }
 
+.operations-panel-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(255, 255, 255, 0.86);
+  border-radius: 10px;
+  color: var(--white);
+  background: var(--navy);
+  box-shadow: 0 5px 12px rgba(6, 38, 83, 0.12);
+  text-decoration: none;
+  transition: background 180ms ease;
+}
+.operations-panel-link:hover { background: var(--blue); }
+.operations-panel-link:focus-visible,
+.admin-floating-link:focus-visible { outline: 3px solid #137c80; outline-offset: 3px; }
+.operations-menu-link { display: flex; align-items: center; gap: 8px; color: var(--navy); font-weight: 700; }
+
 .login-page {
   display: grid;
   min-height: 100vh;
@@ -2000,7 +1972,7 @@ h1 span {
 
 @media (max-width: 1120px) {
   .header {
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
     gap: 18px;
     min-height: 96px;
   }
@@ -2097,7 +2069,8 @@ h1 span {
 
 @media (max-width: 760px) {
   .header {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 10px;
     padding: 10px 16px;
   }
 
@@ -2107,12 +2080,12 @@ h1 span {
   }
 
   .brand {
-    gap: 10px;
+    gap: 8px;
   }
 
   .brand img {
-    width: 74px;
-    height: 74px;
+    width: 60px;
+    height: 60px;
   }
 
   .brand-text strong {
@@ -2285,6 +2258,7 @@ h1 span {
     width: 44px;
     height: 44px;
   }
+
 
   .admin-page {
     grid-template-columns: 1fr;

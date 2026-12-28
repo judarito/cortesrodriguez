@@ -20,6 +20,7 @@ import { consumeQueuedNotification, dispatchPendingAppNotifications, dispatchPen
 import { handleOperationsNotificationOps } from './routes/operationsNotificationOps.js'
 import { handleOperationsRequestActivity } from './routes/operationsRequestActivity.js'
 import { handleOperationsPaymentExceptions } from './routes/operationsPaymentExceptions.js'
+import { verifyTurnstileToken } from './turnstile.js'
 import {
   isLandingRequestApi,
   isLandingRequestButtonEnabled,
@@ -143,14 +144,47 @@ export default {
         if (!env.ADMIN_EMAIL || !env.ADMIN_PASSWORD || !env.JWT_SECRET) {
           throw new Error('Faltan ADMIN_EMAIL, ADMIN_PASSWORD o JWT_SECRET.')
         }
+        if (Number(request.headers.get('content-length') || 0) > 16 * 1024) {
+          return json({ error: 'La solicitud supera el tamaño máximo permitido.' }, request, 413)
+        }
 
-        const { email, password } = await request.json()
+        const body = await request.json().catch(() => ({}))
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : ''
+        const password = typeof body.password === 'string' ? body.password : ''
+        if (env.TURNSTILE_SECRET_KEY && (!isValidTurnstileToken(body.turnstileToken) || !await verifyTurnstileToken(body.turnstileToken, request, env.TURNSTILE_SECRET_KEY, 'editorial_login'))) {
+          return json({ error: 'No se pudo verificar el acceso. Actualiza la verificación e inténtalo de nuevo.' }, request, 400)
+        }
+        if (email.length > 320 || password.length > 512) return json({ error: 'Credenciales inválidas.' }, request, 401)
+        const adminAttemptKeys = await getEditorialLoginAttemptKeys(request, email, env.JWT_SECRET)
+        const adminLoginLimit = await getEditorialLoginLimit(env, adminAttemptKeys)
+        if (adminLoginLimit.locked) return json({ error: 'Credenciales inválidas.' }, request, 401)
 
-        if (email !== env.ADMIN_EMAIL || password !== env.ADMIN_PASSWORD) {
+        if (email !== String(env.ADMIN_EMAIL).trim().toLowerCase() || password !== env.ADMIN_PASSWORD) {
+          await recordEditorialFailedLogin(env, adminAttemptKeys)
           return json({ error: 'Credenciales inválidas.' }, request, 401)
         }
 
-        return json({ token: await signJwt(env, { sub: email, role: 'admin' }) }, request)
+        await clearEditorialAccountLimit(env, adminAttemptKeys.account)
+        await ensureSchema(env)
+        const token = await signJwt(env, { sub: email, role: 'admin' })
+        const client = getClient(env)
+        await client.execute({
+          sql: 'INSERT INTO admin_sessions (token_hash, subject, expires_at) VALUES (?, ?, ?) ',
+          args: [await sha256(token), email, Math.floor(Date.now() / 1000) + 60 * 60 * 12],
+        })
+        return json({ token }, request)
+      }
+
+      if (url.pathname === '/api/admin/logout' && request.method === 'POST') {
+        const token = request.headers.get('authorization')?.replace(/^Bearer\s+/i, '') || ''
+        if (token) {
+          await ensureSchema(env)
+          await getClient(env).execute({
+            sql: 'UPDATE admin_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL',
+            args: [Math.floor(Date.now() / 1000), await sha256(token)],
+          })
+        }
+        return json({ ok: true }, request)
       }
 
       if (url.pathname === '/api/admin/content' && request.method === 'PUT') {
@@ -441,6 +475,15 @@ async function ensureSchema(env) {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
   `)
+  await client.execute(`
+    CREATE TABLE IF NOT EXISTS admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      subject TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      revoked_at INTEGER
+    )
+  `)
+  await client.execute('CREATE INDEX IF NOT EXISTS idx_admin_sessions_expiry ON admin_sessions (expires_at)')
 }
 
 async function getLatestLandingContentRecord(env) {
@@ -1310,7 +1353,92 @@ async function requireJwt(request, env) {
   if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000)) throw new HttpError('Sesión vencida.', 401)
   if (payload.role !== 'admin') throw new HttpError('Sesión sin permisos.', 403)
 
+  await ensureSchema(env)
+  const session = await getClient(env).execute({
+    sql: 'SELECT token_hash FROM admin_sessions WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ? LIMIT 1',
+    args: [await sha256(token), Math.floor(Date.now() / 1000)],
+  })
+  if (!session.rows.length) throw new HttpError('Sesión inválida.', 401)
+
   return payload
+}
+
+async function getEditorialLoginAttemptKeys(request, email, secret) {
+  return {
+    account: await hmac({ JWT_SECRET: secret }, `editorial-login-account:${email}`),
+    ip: await hmac({ JWT_SECRET: secret }, `editorial-login-ip:${request.headers.get('cf-connecting-ip') || 'unknown'}`),
+  }
+}
+
+async function getEditorialLoginLimit(env, keys) {
+  if (!env.NEON_DATABASE_URL) return { locked: false }
+  const { neon } = await import('@neondatabase/serverless')
+  const sql = neon(env.NEON_DATABASE_URL)
+  await sql`
+    WITH expired AS (
+      SELECT scope, identifier_hash FROM operations.login_attempt_limits
+      WHERE expires_at <= NOW()
+      ORDER BY expires_at
+      LIMIT 100
+      FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM operations.login_attempt_limits a
+    USING expired e
+    WHERE a.scope = e.scope AND a.identifier_hash = e.identifier_hash
+  `
+  const rows = await sql`
+    SELECT COALESCE(bool_or(locked_until > NOW()), FALSE) AS locked
+    FROM operations.login_attempt_limits
+    WHERE (scope = 'account' AND identifier_hash = ${keys.account})
+       OR (scope = 'ip' AND identifier_hash = ${keys.ip})
+  `
+  return { locked: Boolean(rows[0]?.locked) }
+}
+
+async function recordEditorialFailedLogin(env, keys) {
+  if (!env.NEON_DATABASE_URL) return
+  const { neon } = await import('@neondatabase/serverless')
+  const sql = neon(env.NEON_DATABASE_URL)
+  await sql`
+    INSERT INTO operations.login_attempt_limits
+      (scope, identifier_hash, failed_attempts, window_started_at, locked_until, expires_at)
+    VALUES
+      ('account', ${keys.account}, 1, NOW(), NULL, NOW() + INTERVAL '1 day'),
+      ('ip', ${keys.ip}, 1, NOW(), NULL, NOW() + INTERVAL '1 day')
+    ON CONFLICT (scope, identifier_hash) DO UPDATE SET
+      failed_attempts = CASE
+        WHEN operations.login_attempt_limits.window_started_at < NOW() - INTERVAL '15 minutes' THEN 1
+        ELSE operations.login_attempt_limits.failed_attempts + 1
+      END,
+      window_started_at = CASE
+        WHEN operations.login_attempt_limits.window_started_at < NOW() - INTERVAL '15 minutes' THEN NOW()
+        ELSE operations.login_attempt_limits.window_started_at
+      END,
+      locked_until = CASE
+        WHEN (CASE WHEN operations.login_attempt_limits.window_started_at < NOW() - INTERVAL '15 minutes' THEN 1
+          ELSE operations.login_attempt_limits.failed_attempts + 1 END) >= 15 THEN NOW() + INTERVAL '30 minutes'
+        WHEN (CASE WHEN operations.login_attempt_limits.window_started_at < NOW() - INTERVAL '15 minutes' THEN 1
+          ELSE operations.login_attempt_limits.failed_attempts + 1 END) >= 10 THEN NOW() + INTERVAL '5 minutes'
+        WHEN (CASE WHEN operations.login_attempt_limits.window_started_at < NOW() - INTERVAL '15 minutes' THEN 1
+          ELSE operations.login_attempt_limits.failed_attempts + 1 END) >= 5 THEN NOW() + INTERVAL '1 minute'
+        ELSE NULL
+      END,
+      expires_at = NOW() + INTERVAL '1 day'
+  `
+}
+
+async function clearEditorialAccountLimit(env, accountHash) {
+  if (!env.NEON_DATABASE_URL) return
+  const { neon } = await import('@neondatabase/serverless')
+  const sql = neon(env.NEON_DATABASE_URL)
+  await sql`
+    DELETE FROM operations.login_attempt_limits
+    WHERE scope = 'account' AND identifier_hash = ${accountHash}
+  `
+}
+
+function isValidTurnstileToken(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 2048
 }
 
 async function hmac(env, data) {
@@ -1325,6 +1453,10 @@ async function hmac(env, data) {
   )
   const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data))
   return base64UrlEncodeBytes(new Uint8Array(signature))
+}
+
+async function sha256(value) {
+  return base64UrlEncodeBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))))
 }
 
 function base64UrlEncode(value) {
